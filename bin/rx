@@ -29,6 +29,7 @@ EXIT_CODES = {"usage": 2, "not_found": 3, "needs_target": 7, "blocked": 9, "name
               "finished": 11, "live": 12, "peer_down": 13, "timeout": 124, "rex": 1}
 PEER_PROBE_TIMEOUT = 5
 HOST = None
+IDENTITY = re.compile(r"[A-Za-z0-9._:-]+")
 
 
 class RxError(Exception):
@@ -296,13 +297,21 @@ def sender_name():
     return me() or "rx"
 
 
+def peer_identity():
+    sender, machine = sender_name(), machine_name()
+    for value in (sender, machine):
+        if not IDENTITY.fullmatch(value):
+            raise RxError("usage", f"{value!r} is not a valid sender or machine name: use letters, digits, . _ : -")
+    return sender, machine
+
+
 def tagged(record, text, raw):
     if raw:
         return text
-    sender = sender_name()
     if HOST:
-        machine = machine_name()
+        sender, machine = peer_identity()
         return f'<rx from="{sender}@{machine}" reach="rx --host {machine} send {sender}">{text}</rx>'
+    sender = sender_name()
     reach = ""
     if me() and record.get("parent") == me():
         reach = f' reach="rx send {sender} when done or stuck"'
@@ -700,6 +709,12 @@ def command_watch(_args):
         time.sleep(WATCH_INTERVAL)
 
 
+def check_host_send(args):
+    if args.force or args.raw:
+        raise RxError("usage", "--host send does not take --force or --raw")
+    peer_identity()
+
+
 HOST_FUNCTIONS = (command_ls, command_get, command_read, command_send, command_wait)
 
 
@@ -781,6 +796,8 @@ def main(argv=None):
     try:
         if HOST is not None and (not HOST.strip() or args.func not in HOST_FUNCTIONS):
             raise RxError("usage", "--host needs a host label, and works with ls, get, read, send, and wait only")
+        if HOST is not None and args.func is command_send:
+            check_host_send(args)
         return args.func(args)
     except RxError as error:
         print(json.dumps({"error": {"kind": error.kind, "message": str(error)}}), file=sys.stderr)

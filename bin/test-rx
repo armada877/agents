@@ -449,7 +449,7 @@ class PeerTests(Base):
         self.assertEqual(command, ["rex", "ls", "--json"])
         self.assertNotIn("REX_SERVER", environment)
 
-    def test_plain_ls_with_rex_server_exported_keeps_registry(self):
+    def test_plain_ls_with_rex_server_exported_passes_no_dash_s(self):
         fake = FakeRex(sessions={"sessions": [{"session_id": "session:s"}]}, blocks={"session:s": []})
         code, _, _, fake = self.run_rx("ls", fake=fake)
         self.assertEqual(code, 0)
@@ -573,7 +573,57 @@ class PeerTests(Base):
         self.assertEqual(len(pasted), 1)
         self.assertIn("session:p2", pasted[0])
         self.assertIn('from=\\"h-home@home-box\\"', pasted[0][-1])
+        pressed = [command for command, _ in fake.calls if command[3:6] == ["block", "send-key", "-s"]]
+        self.assertEqual(len(pressed), 1)
+        self.assertEqual(pressed[0][:3], ["rex", "-S", "peer"])
+        self.assertEqual(pressed[0][-1], "enter")
         self.assertEqual(self.registry(), self.before)
+
+    def test_host_send_refuses_force_and_raw(self):
+        for flag in ("--force", "--raw"):
+            with self.subTest(flag=flag):
+                code, _, err, fake = self.run_rx("--host", "peer", "send", "o-x", "hello", flag)
+                self.assertEqual((code, json.loads(err)["error"]["kind"]), (2, "usage"))
+                self.assertEqual(fake.calls, [])
+        self.assertEqual(self.registry(), self.before)
+
+    def test_host_send_refuses_a_bad_sender_or_machine(self):
+        cases = (("a b", "home-box"), ('x"y', "home-box"), ("h; rm -rf x", "home-box"), ("", "home-box"),
+                 ("h", 'box" reach="evil'), ("h", "box one"), ("h", "bo\nx"))
+        for name, machine in cases:
+            with self.subTest(name=name, machine=machine):
+                with patch.dict(os.environ, {"RX_NAME": name, "RX_MACHINE": machine, "REX_BLOCK": "block:a b"}):
+                    code, _, err, fake = self.run_rx("--host", "peer", "send", "o-x", "hello")
+                self.assertEqual((code, json.loads(err)["error"]["kind"]), (2, "usage"))
+                self.assertEqual(fake.calls, [])
+
+    def test_host_send_accepts_dots_colons_and_dashes(self):
+        with patch.dict(os.environ, {"RX_NAME": "h.1:a-b_c", "RX_MACHINE": "home-box.lan"}):
+            code, _, _, fake = self.run_rx("--host", "peer", "send", "o-x", "hello")
+        self.assertEqual(code, 0)
+        self.assertTrue(fake.calls)
+
+    def test_host_send_without_a_name_uses_the_block_id(self):
+        environment = {key: value for key, value in os.environ.items() if key != "RX_NAME"}
+        environment["RX_MACHINE"] = "home-box"
+        with patch.dict(os.environ, environment, clear=True):
+            rx.HOST = "peer"
+            text = rx.tagged(record("block:p-o", "o-x"), "hi", raw=False)
+        self.assertEqual(text, f'<rx from="{PARENT}@home-box" reach="rx --host home-box send {PARENT}">hi</rx>')
+
+    def test_timeout_from_rex_on_a_down_peer_is_peer_down(self):
+        def timing_out(command, **kwargs):
+            raise subprocess.TimeoutExpired(command, 1)
+
+        code, _, err, _ = self.run_rx("--host", "peer", "read", "o-x", fake=timing_out)
+        self.assertEqual((code, json.loads(err)["error"]["kind"]), (13, "peer_down"))
+        self.assertEqual(self.registry(), self.before)
+
+    def test_host_get_of_a_block_missing_on_the_peer_leaves_registry(self):
+        code, _, err, _ = self.run_rx("--host", "peer", "get", "w-gone")
+        self.assertEqual((code, json.loads(err)["error"]["kind"]), (3, "not_found"))
+        self.assertEqual(self.registry(), self.before)
+        self.assertEqual(state.read_record(CHILD)["state"], "live")
 
     def test_host_never_starts_the_watcher(self):
         rx.HOST = "peer"
