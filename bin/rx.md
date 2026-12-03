@@ -91,6 +91,13 @@ A user draft holds the message. A plain program gets the text at once.
 `rx send` refuses a `blocked` agent unless you give `--force`. The default
 timeout is 600 seconds.
 
+`rx send --detach` resolves the target and refuses a gone or `blocked` target
+at once. Then it starts the normal send in a background process with a new
+session and no stdio. It prints `{"queued": true, "target": ..., "pid": ...}`
+and exits 0 at once. The background send keeps the same tag, `--timeout`,
+`--force`, and `--raw`. It reports no later failure. Use it when the caller
+must not wait, for example a worker that sends its final REPORT.
+
 A foreground `rx send` keeps the caller `working` during this wait. An `rx wait` on the caller can then time out (exit 124). `[test: owner to h, 2026-11-28]`
 
 It wraps the text in a tag: `<rx from="o-topic">text</rx>`. A message to

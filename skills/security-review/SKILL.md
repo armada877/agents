@@ -74,7 +74,7 @@ status: done | needs-input | failed
 <each command and its result>
 ```
 
-Then run `rx send <owner> "REPORT: <report path> status=<status>"`, and
+Then run `rx send --detach <owner> "REPORT: <report path> status=<status>"`, and
 end your turn.
 
 ## Open findings
