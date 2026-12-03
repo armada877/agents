@@ -388,8 +388,8 @@ PEER_BLOCKS = {"session:p1": [{"block_id": "block:p-shell", "label": "shell"}],
 
 
 class FakeRex:
-    def __init__(self, up=True, sessions=PEER_SESSIONS, blocks=PEER_BLOCKS):
-        self.up, self.sessions, self.blocks, self.calls = up, sessions, blocks, []
+    def __init__(self, up=True, sessions=PEER_SESSIONS, blocks=PEER_BLOCKS, apps=None):
+        self.up, self.sessions, self.blocks, self.apps, self.calls = up, sessions, blocks, apps or {}, []
 
     def __call__(self, command, **kwargs):
         self.calls.append((list(command), kwargs.get("env")))
@@ -405,7 +405,10 @@ class FakeRex:
         if args[:2] == ["block", "call"] and args[-1] == "process":
             return subprocess.CompletedProcess(command, 0, json.dumps({"foreground": None, "last_exit": None}), "")
         if args[:2] == ["block", "call"]:
-            return subprocess.CompletedProcess(command, 0, json.dumps({"records": [{"state": "idle"}]}), "")
+            root = {"state": "idle"}
+            if args[5] in self.apps:
+                root["app"] = self.apps[args[5]]
+            return subprocess.CompletedProcess(command, 0, json.dumps({"records": [root]}), "")
         if args[:2] == ["block", "capture"]:
             return subprocess.CompletedProcess(command, 0, "peer screen\n❯ ", "")
         return subprocess.CompletedProcess(command, 0, "{}", "")
@@ -495,6 +498,40 @@ class PeerTests(Base):
                 rx.resolve("dup")
         self.assertEqual(caught.exception.kind, "usage")
 
+    def session_with_two_blocks(self, apps):
+        sessions = {"sessions": [{"session_id": "session:p1", "label": "h"}]}
+        blocks = {"session:p1": [{"block_id": "block:agent", "label": "shell"}, {"block_id": "block:plain", "label": "shell"}]}
+        return FakeRex(sessions=sessions, blocks=blocks, apps=apps)
+
+    def test_host_session_label_with_two_blocks_picks_the_agent_block(self):
+        with patch.object(rx.subprocess, "run", side_effect=self.session_with_two_blocks({"block:agent": "claude-code"})):
+            rx.HOST = "peer"
+            self.assertEqual(rx.resolve("h")["block_id"], "block:agent")
+
+    def test_host_session_label_with_no_agent_block_is_a_usage_error(self):
+        with patch.object(rx.subprocess, "run", side_effect=self.session_with_two_blocks({})):
+            rx.HOST = "peer"
+            with self.assertRaises(rx.RxError) as caught:
+                rx.resolve("h")
+        self.assertEqual(caught.exception.kind, "usage")
+
+    def test_host_session_label_with_two_agent_blocks_is_a_usage_error(self):
+        apps = {"block:agent": "claude-code", "block:plain": "codex"}
+        with patch.object(rx.subprocess, "run", side_effect=self.session_with_two_blocks(apps)):
+            rx.HOST = "peer"
+            with self.assertRaises(rx.RxError) as caught:
+                rx.resolve("h")
+        self.assertEqual(caught.exception.kind, "usage")
+
+    def test_host_send_to_a_session_label_reaches_the_agent_block(self):
+        fake = self.session_with_two_blocks({"block:agent": "claude-code"})
+        code, _, _, fake = self.run_rx("--host", "peer", "send", "h", "hello", fake=fake)
+        self.assertEqual(code, 0)
+        pasted = [command for command, _ in fake.calls if command[3:5] == ["api", "call"]]
+        self.assertEqual(len(pasted), 1)
+        self.assertIn("block:agent", pasted[0][-1])
+        self.assertEqual(self.registry(), self.before)
+
     def test_host_read_prints_peer_screen_and_leaves_registry(self):
         code, out, _, _ = self.run_rx("--host", "peer", "read", "o-x", "--lines", "1")
         self.assertEqual((code, out), (0, "❯ \n"))
@@ -552,6 +589,18 @@ class PeerTests(Base):
         code, _, err, _ = self.run_rx("--host", " ", "ls")
         self.assertEqual((code, json.loads(err)["error"]["kind"]), (2, "usage"))
 
+    def test_host_rejects_a_label_with_a_leading_dash_or_bad_characters(self):
+        for label in ("-S", "--help", "a b", 'x"y', "-"):
+            with self.subTest(label=label):
+                code, _, err, fake = self.run_rx(f"--host={label}", "ls")
+                self.assertEqual((code, json.loads(err)["error"]["kind"]), (2, "usage"))
+                self.assertEqual(fake.calls, [])
+
+    def test_host_accepts_a_label_with_dots_colons_and_dashes(self):
+        code, _, _, fake = self.run_rx("--host", "peer-1.lan:2", "ls")
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.hosted()[0][:3], ["rex", "-S", "peer-1.lan:2"])
+
     def test_send_tags_sender_and_machine(self):
         with patch.dict(os.environ, {"RX_NAME": "h-home", "RX_MACHINE": "home-box"}):
             rx.HOST = "peer"
@@ -589,7 +638,8 @@ class PeerTests(Base):
 
     def test_host_send_refuses_a_bad_sender_or_machine(self):
         cases = (("a b", "home-box"), ('x"y', "home-box"), ("h; rm -rf x", "home-box"), ("", "home-box"),
-                 ("h", 'box" reach="evil'), ("h", "box one"), ("h", "bo\nx"))
+                 ("h", 'box" reach="evil'), ("h", "box one"), ("h", "bo\nx"),
+                 ("--force", "home-box"), ("-h", "home-box"), ("h", "-S"), ("h", "--help"))
         for name, machine in cases:
             with self.subTest(name=name, machine=machine):
                 with patch.dict(os.environ, {"RX_NAME": name, "RX_MACHINE": machine, "REX_BLOCK": "block:a b"}):
