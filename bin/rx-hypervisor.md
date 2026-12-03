@@ -53,7 +53,8 @@ order. Delete each line after its send.
 
 A reply fails when the sender label is not in `rex hosts list`. Queue the
 reply in `h-queue.md`. Tell the user in one line that the reverse host entry
-is missing. Then do the steps below.
+is missing. Ask the user to do the steps below. Do not run `rex hosts add`.
+To delete an entry, the user runs `rex hosts remove <label>`.
 
 ## Peer hosts
 

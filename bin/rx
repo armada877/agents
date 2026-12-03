@@ -29,7 +29,7 @@ EXIT_CODES = {"usage": 2, "not_found": 3, "needs_target": 7, "blocked": 9, "name
               "finished": 11, "live": 12, "peer_down": 13, "timeout": 124, "rex": 1}
 PEER_PROBE_TIMEOUT = 5
 HOST = None
-IDENTITY = re.compile(r"[A-Za-z0-9._:-]+")
+IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 
 
 class RxError(Exception):
@@ -143,6 +143,11 @@ def peer_record(session_id, block_id, name="", session_label=""):
             "host": HOST, "session_label": session_label}
 
 
+def runs_agent(match):
+    observation = observe(match)
+    return bool((observation.get("status") or {}).get("app"))
+
+
 def resolve_peer(target):
     if not target or target == "me":
         raise RxError("usage", "give a terminal name or block ID with --host")
@@ -157,6 +162,10 @@ def resolve_peer(target):
     if not matches:
         matches = [peer_record(session_id, item["block_id"], target, session_label)
                    for session_id, session_label, item in blocks if session_label == target]
+        if len(matches) > 1:
+            matches = [match for match in matches if runs_agent(match)]
+            if len(matches) != 1:
+                raise RxError("usage", f"session {target} on {HOST} has no single agent block: use a block ID")
     if not matches:
         raise RxError("not_found", f"no terminal named {target} on {HOST}")
     if len(matches) > 1:
@@ -796,6 +805,8 @@ def main(argv=None):
     try:
         if HOST is not None and (not HOST.strip() or args.func not in HOST_FUNCTIONS):
             raise RxError("usage", "--host needs a host label, and works with ls, get, read, send, and wait only")
+        if HOST is not None and not IDENTITY.fullmatch(HOST):
+            raise RxError("usage", f"{HOST!r} is not a valid host label: use letters, digits, . _ : -, no leading -")
         if HOST is not None and args.func is command_send:
             check_host_send(args)
         return args.func(args)

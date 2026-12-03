@@ -61,8 +61,10 @@ label from `rex hosts`. Only `ls`, `get`, `read`, `send`, and `wait` take
 - A host run does not read or write the registry. It does not start the
   watcher. The registry holds only local terminals.
 - `<t>` is a Rex block label, a session label, or a block ID. A block label
-  is tried first. `me` is not allowed. Two or more matches give `usage`:
-  use the block ID.
+  is tried first. `me` is not allowed. Two or more block label matches give
+  `usage`: use the block ID. If a session label has several blocks, `rx`
+  picks the one block with a foreground app (`status.app` in `ls`). If not
+  exactly one has it, the result is `usage`.
 - `rx --host <host> ls` lists the blocks that Rex shows, with `name` (the
   block label), `session_label`, `host`, and `status`. It has no `--label`
   and no `--all`. Registry labels, `parent`, and `cwd` are not available.
@@ -73,8 +75,9 @@ label from `rex hosts`. Only `ls`, `get`, `read`, `send`, and `wait` take
   replies with the `reach` command. `MACHINE` must be a label that the
   receiver has in `rex hosts`.
 - `rx --host <host> send` does not take `--force` or `--raw`. It exits 2
-  with `usage`. The sender name and `MACHINE` must match
-  `[A-Za-z0-9._:-]+`. Else it exits 2 with `usage`, before any `rex` call.
+  with `usage`. The sender name, `MACHINE`, and the `--host` label must match
+  `[A-Za-z0-9][A-Za-z0-9._:-]*`. Else it exits 2 with `usage`, before any
+  `rex` call.
 - If `rex whoami` fails for the host, a `rex` error becomes
   `{"error": {"kind": "peer_down", "message": "cannot reach <host>: peer down"}}`
   with exit 13. It is not "is gone". Any other `rex` error keeps its own
