@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -25,7 +26,10 @@ FIRST_TURN_GRACE = 90
 WATCH_INTERVAL = 2
 WATCH_IDLE_EXIT = 1800
 EXIT_CODES = {"usage": 2, "not_found": 3, "needs_target": 7, "blocked": 9, "name_taken": 10,
-              "finished": 11, "live": 12, "timeout": 124, "rex": 1}
+              "finished": 11, "live": 12, "peer_down": 13, "timeout": 124, "rex": 1}
+PEER_PROBE_TIMEOUT = 5
+HOST = None
+IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 
 
 class RxError(Exception):
@@ -45,11 +49,37 @@ def age_seconds(stamp):
         return float("inf")
 
 
+def rex_environment():
+    return {key: value for key, value in os.environ.items() if key != "REX_SERVER"}
+
+
+def rex_command(*args):
+    return ["rex", "-S", HOST, *args] if HOST else ["rex", *args]
+
+
+def peer_reachable():
+    try:
+        probe = subprocess.run(rex_command("whoami"), capture_output=True, text=True,
+                               timeout=PEER_PROBE_TIMEOUT, env=rex_environment())
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0
+
+
+def peer_down():
+    return RxError("peer_down", f"cannot reach {HOST}: peer down")
+
+
 def rex(*args, check=True, timeout=20):
     try:
-        result = subprocess.run(["rex", *args], capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(rex_command(*args), capture_output=True, text=True, timeout=timeout,
+                                env=rex_environment())
     except (OSError, subprocess.TimeoutExpired) as error:
+        if HOST and not peer_reachable():
+            raise peer_down() from None
         raise RxError("rex", f"rex {args[0]}: {error}") from None
+    if result.returncode and HOST and not peer_reachable():
+        raise peer_down()
     if check and result.returncode:
         raise RxError("rex", f"rex {' '.join(args[:2])}: {result.stderr.strip() or result.returncode}")
     return result
@@ -100,7 +130,52 @@ def live_records():
     return [record for record in rx_state.records() if is_live(record)]
 
 
+def peer_blocks():
+    found = []
+    for session in rex_json("ls", "--json").get("sessions") or []:
+        listing = rex_json("block", "ls", "-s", session["session_id"], "--json")
+        found.extend((session["session_id"], session.get("label") or "", item) for item in listing.get("blocks") or [])
+    return found
+
+
+def peer_record(session_id, block_id, name="", session_label=""):
+    return {"block_id": block_id, "session_id": session_id, "name": name, "labels": {}, "state": "live",
+            "host": HOST, "session_label": session_label}
+
+
+def runs_agent(match):
+    observation = observe(match)
+    return bool((observation.get("status") or {}).get("app"))
+
+
+def resolve_peer(target):
+    if not target or target == "me":
+        raise RxError("usage", "give a terminal name or block ID with --host")
+    if target.startswith("block:"):
+        session_id = session_of(target)
+        if not session_id:
+            raise RxError("not_found", f"no block {target} on {HOST}")
+        return peer_record(session_id, target)
+    blocks = peer_blocks()
+    matches = [peer_record(session_id, item["block_id"], target, session_label)
+               for session_id, session_label, item in blocks if item.get("label") == target]
+    if not matches:
+        matches = [peer_record(session_id, item["block_id"], target, session_label)
+                   for session_id, session_label, item in blocks if session_label == target]
+        if len(matches) > 1:
+            matches = [match for match in matches if runs_agent(match)]
+            if len(matches) != 1:
+                raise RxError("usage", f"session {target} on {HOST} has no single agent block: use a block ID")
+    if not matches:
+        raise RxError("not_found", f"no terminal named {target} on {HOST}")
+    if len(matches) > 1:
+        raise RxError("usage", f"{len(matches)} blocks on {HOST} are named {target}: use a block ID")
+    return matches[0]
+
+
 def resolve(target):
+    if HOST:
+        return resolve_peer(target)
     target = target or me()
     if not target:
         raise RxError("needs_target", "give a terminal name or block ID")
@@ -166,7 +241,7 @@ def busy(record, observation):
 
 
 def finish(record, exit_info=None):
-    if not rx_state.read_record(record["block_id"]):
+    if HOST or not rx_state.read_record(record["block_id"]):
         return
     record["state"] = "finished"
     record["finished_at"] = now()
@@ -218,16 +293,33 @@ def ready(record):
     return state in ("idle", "done") and input_is_empty(capture(record)), observation
 
 
+def machine_name():
+    return os.environ.get("RX_MACHINE") or socket.gethostname().split(".")[0]
+
+
 def sender_name():
+    if HOST:
+        return os.environ.get("RX_NAME") or me() or "rx"
     record = rx_state.read_record(me()) if me() else None
     if record and record.get("name"):
         return record["name"]
     return me() or "rx"
 
 
+def peer_identity():
+    sender, machine = sender_name(), machine_name()
+    for value in (sender, machine):
+        if not IDENTITY.fullmatch(value):
+            raise RxError("usage", f"{value!r} is not a valid sender or machine name: use letters, digits, . _ : -")
+    return sender, machine
+
+
 def tagged(record, text, raw):
     if raw:
         return text
+    if HOST:
+        sender, machine = peer_identity()
+        return f'<rx from="{sender}@{machine}" reach="rx --host {machine} send {sender}">{text}</rx>'
     sender = sender_name()
     reach = ""
     if me() and record.get("parent") == me():
@@ -274,7 +366,7 @@ def parse_labels(pairs):
 
 
 def ensure_watcher():
-    if os.environ.get("RX_NO_WATCH") == "1":
+    if HOST or os.environ.get("RX_NO_WATCH") == "1":
         return
     lock = rx_state.state_home() / "rx" / "watch.lock"
     lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -286,7 +378,7 @@ def ensure_watcher():
         fcntl.flock(stream, fcntl.LOCK_UN)
     log = (rx_state.state_home() / "rx" / "watch.log").open("a")
     subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "watch"], stdin=subprocess.DEVNULL,
-                     stdout=log, stderr=log, start_new_session=True)
+                     stdout=log, stderr=log, start_new_session=True, env=rex_environment())
 
 
 def command_run(args):
@@ -327,6 +419,9 @@ def command_run(args):
 
 def summary(record, observation=None):
     item = {key: record.get(key) for key in ("name", "block_id", "session_id", "parent", "labels", "cwd", "state", "created_at")}
+    if record.get("host"):
+        item["host"] = record["host"]
+        item["session_label"] = record.get("session_label")
     if observation is not None:
         item["status"] = observation.get("status")
         item["last_exit"] = observation.get("last_exit")
@@ -341,7 +436,20 @@ def matches(record, wanted):
     return all(labels.get(key) == value for key, value in wanted.items())
 
 
+def command_ls_peer(args):
+    if args.label or args.all:
+        raise RxError("usage", "--host ls takes no --label or --all: it lists Rex labels only")
+    items = []
+    for session_id, session_label, item in peer_blocks():
+        record = peer_record(session_id, item["block_id"], item.get("label") or "", session_label)
+        items.append(summary(record, observe(record)))
+    print_json({"terminals": items})
+    return 0
+
+
 def command_ls(args):
+    if HOST:
+        return command_ls_peer(args)
     wanted = parse_labels(args.label)
     items = []
     for record in rx_state.records():
@@ -441,6 +549,8 @@ def wait_children(args):
 
 
 def command_wait(args):
+    if args.children and HOST:
+        raise RxError("usage", "--children needs the local registry: do not use it with --host")
     if args.children:
         result, code = wait_children(args)
     else:
@@ -608,8 +718,18 @@ def command_watch(_args):
         time.sleep(WATCH_INTERVAL)
 
 
+def check_host_send(args):
+    if args.force or args.raw:
+        raise RxError("usage", "--host send does not take --force or --raw")
+    peer_identity()
+
+
+HOST_FUNCTIONS = (command_ls, command_get, command_read, command_send, command_wait)
+
+
 def parser():
     root = argparse.ArgumentParser(prog="rx", description="Run and watch agents in Rex terminals. See bin/rx.md.")
+    root.add_argument("--host", metavar="LABEL", help="act on another Rex host: ls, get, read, send, wait only")
     commands = root.add_subparsers(dest="command", required=True)
 
     run = commands.add_parser("run", help="start a program in a new Rex terminal")
@@ -679,8 +799,16 @@ def parser():
 
 
 def main(argv=None):
+    global HOST
     args = parser().parse_args(argv)
+    HOST = args.host
     try:
+        if HOST is not None and (not HOST.strip() or args.func not in HOST_FUNCTIONS):
+            raise RxError("usage", "--host needs a host label, and works with ls, get, read, send, and wait only")
+        if HOST is not None and not IDENTITY.fullmatch(HOST):
+            raise RxError("usage", f"{HOST!r} is not a valid host label: use letters, digits, . _ : -, no leading -")
+        if HOST is not None and args.func is command_send:
+            check_host_send(args)
         return args.func(args)
     except RxError as error:
         print(json.dumps({"error": {"kind": error.kind, "message": str(error)}}), file=sys.stderr)
