@@ -550,13 +550,35 @@ class RunRootTests(unittest.TestCase):
             with self.assertRaisesRegex(module.SandboxError, "belongs to another user"):
                 module.sandbox_runtime_dir()
 
-    def test_database_without_the_config_table_uses_the_fallback_rule(self):
-        self.write_database("/x/containers", "/x/tmp", table="Other")
-        self.assertEqual(module.podman_run_dirs(), (self.fallback / "containers", self.fallback / "libpod" / "tmp"))
+    def assert_database_refused(self):
+        database = self.storage / "graph" / "db.sql"
+        with self.assertRaises(module.SandboxError) as caught:
+            module.podman_run_dirs()
+        self.assertIn(str(database), str(caught.exception))
+        self.assertIn(f"mv {database.parent} {database.parent}.bak-", str(caught.exception))
+        self.assertFalse(self.fallback.exists())
 
-    def test_database_that_sqlite_cannot_read_uses_the_fallback_rule(self):
+    def test_database_without_the_config_table_stops_with_the_repair(self):
+        self.write_database("/x/containers", "/x/tmp", table="Other")
+        self.assert_database_refused()
+
+    def test_database_that_sqlite_cannot_read_stops_with_the_repair(self):
         (self.storage / "graph" / "db.sql").write_bytes(b"not a database" * 100)
-        self.assertEqual(module.podman_run_dirs(), (self.fallback / "containers", self.fallback / "libpod" / "tmp"))
+        self.assert_database_refused()
+
+    def test_database_with_a_relative_run_root_stops_with_the_repair(self):
+        self.write_database("containers", "/x/tmp")
+        self.assert_database_refused()
+
+    def test_ancestor_symlink_is_refused(self):
+        target = self.root / "elsewhere"
+        target.mkdir(mode=0o700)
+        link = self.root / "tmp" / "link"
+        link.symlink_to(target)
+        self.write_database(link / "containers", self.root / "tmp" / "t")
+        with self.assertRaisesRegex(module.SandboxError, "symlink in its path.*mv "):
+            module.podman_run_dirs()
+        self.assertFalse((target / "containers").exists())
 
     def test_read_does_not_change_the_database(self):
         self.write_database("/x/containers", "/x/tmp")
