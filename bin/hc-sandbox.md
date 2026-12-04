@@ -181,10 +181,14 @@ gives each `podman` command its own folders:
 | Images and containers | `~/.local/share/hc-sandbox/graph` |
 | Volumes | `~/.local/share/hc-sandbox/volumes` |
 | Networks | `~/.local/share/hc-sandbox/networks` |
-| Run state, runtime folder | `/run/user/<uid>/hc-sandbox`, or `/tmp/hc-sandbox-<uid>` when `/run/user/<uid>` is not a private folder of the user |
+| Run state, runtime folder | `/run/user/<uid>/hc-sandbox`, or `/tmp/hc-sandbox-<uid>` |
 
-If `graph/db.sql` stores another run root, that run root wins. If hc-sandbox cannot use it, the error
-names the database and the repair: `mv <graph> <graph>.bak-<date>`.
+hc-sandbox uses `/run/user/<uid>` only when it is a mount point of the user with mode 0700, as systemd-logind makes
+it. A plain folder there is lost on a restart, so hc-sandbox uses `/tmp/hc-sandbox-<uid>`.
+
+If `graph/db.sql` stores another run root, that run root wins. If it stores a graph root or volume path that differs
+from the one hc-sandbox passes, or a run root that hc-sandbox cannot use, the error names the database and the
+repair: `mv <graph> <graph>.bak-<date>`.
 
 So a plain `podman ps -a`, `podman images`, `podman network ls`, or
 `podman volume ls` shows nothing from the sandbox. Live services do not see

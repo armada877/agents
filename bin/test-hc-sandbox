@@ -415,14 +415,23 @@ class RunRootTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+        self.mounted = True
+        patcher = unittest.mock.patch.object(module.os.path, "ismount", side_effect=lambda path: self.mounted)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def make_user_dir(self, mode=0o700):
         self.user_dir.mkdir(mode=mode)
         self.user_dir.chmod(mode)
 
-    def write_database(self, run_root, tmp_dir, table="DBConfig"):
+    def write_database(self, run_root, tmp_dir, table="DBConfig", graph_root=None, volume_dir=None):
+        graph_root = graph_root or self.storage / "graph"
+        volume_dir = volume_dir or self.storage / "volumes"
         with contextlib.closing(sqlite3.connect(self.storage / "graph" / "db.sql")) as db:
-            db.execute(f"CREATE TABLE {table} (ID INTEGER, TmpDir TEXT, RunRoot TEXT)")
-            db.execute(f"INSERT INTO {table} VALUES (0, ?, ?)", (str(tmp_dir), str(run_root)))
+            db.execute(f"CREATE TABLE {table} (ID INTEGER, SchemaVersion INTEGER, OS TEXT, StaticDir TEXT, "
+                       "TmpDir TEXT, GraphRoot TEXT, RunRoot TEXT, GraphDriver TEXT, VolumeDir TEXT)")
+            db.execute(f"INSERT INTO {table} VALUES (1, 1, 'linux', ?, ?, ?, ?, 'overlay', ?)",
+                       (f"{graph_root}/libpod", str(tmp_dir), str(graph_root), str(run_root), str(volume_dir)))
             db.commit()
 
     def test_database_run_root_under_the_user_dir_wins(self):
@@ -451,6 +460,39 @@ class RunRootTests(unittest.TestCase):
         self.assertEqual(module.sandbox_runtime_dir(), self.fallback)
         self.assertEqual(stat.S_IMODE(self.fallback.stat().st_mode), 0o700)
         self.assertEqual(module.podman_run_dirs(), (self.fallback / "containers", self.fallback / "libpod" / "tmp"))
+
+    def test_user_dir_that_is_not_a_mount_point_uses_the_fallback(self):
+        self.make_user_dir()
+        self.mounted = False
+        self.assertEqual(module.sandbox_runtime_dir(), self.fallback)
+
+    def test_old_store_database_with_a_tmp_run_root_is_read_from_a_copy(self):
+        run_root = self.root / "tmp" / f"containers-user-{os.getuid()}" / "containers"
+        tmp_dir = self.root / "tmp" / f"podman-run-{os.getuid()}" / "libpod" / "tmp"
+        self.write_database(run_root, tmp_dir)
+        copy = self.root / "copy.sql"
+        shutil.copy(self.storage / "graph" / "db.sql", copy)
+        self.assertEqual(module.stored_config()[1:3], (str(run_root), str(tmp_dir)))
+        self.assertEqual(copy.read_bytes(), (self.storage / "graph" / "db.sql").read_bytes())
+        self.assertEqual(module.podman_run_dirs(), (run_root, tmp_dir))
+        self.assertEqual(stat.S_IMODE(run_root.stat().st_mode), 0o700)
+
+    def test_database_graph_root_that_differs_stops_with_the_repair(self):
+        run_root = self.root / "tmp" / "containers"
+        self.write_database(run_root, self.root / "tmp" / "t", graph_root=self.storage / "other")
+        with self.assertRaisesRegex(module.SandboxError, "graph root .*other.*mv "):
+            module.podman_run_dirs()
+        self.assertFalse(run_root.exists())
+
+    def test_database_volume_path_that_differs_stops_with_the_repair(self):
+        self.write_database(self.root / "tmp" / "containers", self.root / "tmp" / "t",
+                            volume_dir=self.storage / "graph" / "volumes")
+        with self.assertRaises(module.SandboxError) as caught:
+            module.podman_run_dirs()
+        graph = self.storage / "graph"
+        self.assertIn(f"volume path {graph}/volumes", str(caught.exception))
+        self.assertIn(f"hc-sandbox passes {self.storage}/volumes", str(caught.exception))
+        self.assertIn(f"mv {graph} {graph}.bak-", str(caught.exception))
 
     def test_user_dir_with_a_loose_mode_uses_the_fallback(self):
         self.make_user_dir(0o755)
@@ -520,7 +562,7 @@ class RunRootTests(unittest.TestCase):
         self.write_database("/x/containers", "/x/tmp")
         database = self.storage / "graph" / "db.sql"
         before = database.read_bytes()
-        module.stored_run_dirs()
+        module.stored_config()
         self.assertEqual(database.read_bytes(), before)
 
     def test_bus_address_needs_a_socket(self):
