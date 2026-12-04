@@ -576,6 +576,15 @@ class RunRootTests(unittest.TestCase):
         (self.storage / "graph" / "db.sql").write_bytes(b"not a database" * 100)
         self.assert_database_refused()
 
+    def test_database_run_root_with_a_mode_that_cannot_be_set_stops_with_the_repair(self):
+        run_root = self.root / "tmp" / "containers"
+        run_root.mkdir(mode=0o755)
+        run_root.chmod(0o755)
+        self.write_database(run_root, self.root / "tmp" / "t")
+        with unittest.mock.patch.object(Path, "chmod", side_effect=PermissionError(1, "Operation not permitted")):
+            with self.assertRaisesRegex(module.SandboxError, f"cannot set mode on {run_root}: Operation not permitted.*mv "):
+                module.podman_run_dirs()
+
     def test_database_path_that_is_a_directory_stops_with_the_repair(self):
         (self.storage / "graph" / "db.sql").mkdir()
         self.assert_database_refused()

@@ -291,7 +291,10 @@ def claim_dir(path):
             owned = part == path
         check_dir_part(part, info, owned)
     if stat.S_IMODE(info.st_mode) != 0o700:
-        path.chmod(0o700)
+        try:
+            path.chmod(0o700)
+        except OSError as error:
+            raise SandboxError(f"cannot set mode on {path}: {error.strerror}") from error
     return path
 
 
