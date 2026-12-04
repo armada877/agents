@@ -317,8 +317,14 @@ def sandbox_runtime_dir():
 
 def stored_config():
     database = sandbox_storage_dir() / "graph" / "db.sql"
-    if not database.is_file():
+    try:
+        info = database.lstat()
+    except FileNotFoundError:
         return None
+    except OSError as error:
+        raise stored_store_error(database, f"hc-sandbox cannot read its status ({error.strerror})") from error
+    if not stat.S_ISREG(info.st_mode):
+        raise stored_store_error(database, "it is not a regular file")
     try:
         with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(str(database))}?mode=ro", uri=True)) as db:
             row = db.execute("SELECT RunRoot, TmpDir, GraphRoot, VolumeDir FROM DBConfig").fetchone()

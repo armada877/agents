@@ -576,6 +576,14 @@ class RunRootTests(unittest.TestCase):
         (self.storage / "graph" / "db.sql").write_bytes(b"not a database" * 100)
         self.assert_database_refused()
 
+    def test_database_path_that_is_a_directory_stops_with_the_repair(self):
+        (self.storage / "graph" / "db.sql").mkdir()
+        self.assert_database_refused()
+
+    def test_database_path_that_is_a_symlink_stops_with_the_repair(self):
+        (self.storage / "graph" / "db.sql").symlink_to(self.root / "elsewhere")
+        self.assert_database_refused()
+
     def test_database_with_a_relative_run_root_stops_with_the_repair(self):
         self.write_database("containers", "/x/tmp")
         self.assert_database_refused()
