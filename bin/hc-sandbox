@@ -15,7 +15,6 @@ import subprocess
 import stat
 import sys
 import tarfile
-import tempfile
 import time
 import tomllib
 import urllib.parse
@@ -290,7 +289,7 @@ def user_runtime_dir_is_usable():
 
 
 def fallback_runtime_dir():
-    return Path(os.path.realpath(tempfile.gettempdir())) / f"hc-sandbox-{os.getuid()}"
+    return Path(os.path.realpath("/tmp")) / f"hc-sandbox-{os.getuid()}"
 
 
 def sandbox_runtime_dir():

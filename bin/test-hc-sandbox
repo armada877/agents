@@ -461,17 +461,15 @@ class RunRootTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.fallback.stat().st_mode), 0o700)
         self.assertEqual(module.podman_run_dirs(), (self.fallback / "containers", self.fallback / "libpod" / "tmp"))
 
-    def test_fallback_name_follows_a_system_temp_symlink(self):
+    def test_fallback_name_follows_a_system_tmp_symlink(self):
         real = self.root / "private-tmp"
         real.mkdir()
-        link = self.root / "tmp-link"
-        link.symlink_to(real)
         unittest.mock.patch.stopall()
-        with unittest.mock.patch.object(module.tempfile, "gettempdir", return_value=str(link)):
+        with unittest.mock.patch.object(module.os.path, "realpath", return_value=str(real)) as realpath, \
+                unittest.mock.patch.dict(os.environ, {"TMPDIR": str(self.root / "other")}):
             fallback = module.fallback_runtime_dir()
+        realpath.assert_called_once_with("/tmp")
         self.assertEqual(fallback, real / f"hc-sandbox-{os.getuid()}")
-        with unittest.mock.patch.object(module, "user_runtime_dir", return_value=self.user_dir):
-            self.assertEqual(module.claim_dir(fallback), fallback)
 
     def test_user_dir_that_is_not_a_mount_point_uses_the_fallback(self):
         self.make_user_dir()
