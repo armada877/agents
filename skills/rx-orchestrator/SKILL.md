@@ -124,10 +124,9 @@ rx run --name w-<slug> --cwd <worktree> --label role=worker --label rank=4 \
 - Run `rx wait w-<slug> --timeout 30`. If it reports `blocked`, run
   `rx read w-<slug> --lines 40`. A trust prompt goes to the user.
 
-Watch workers with `rx wait --children any` in the background, or with
-`rx wait <worker> --timeout 60`. Read reports on `done` or `idle`.
-On `blocked`, run `rx read <worker> --lines 200` and ask the user.
-The rx watcher also notes a blocked or exited worker.
+Then do not wait on a worker. End your turn. The worker's `REPORT:` message
+is the done signal. The rx watcher notes a blocked or exited worker. On
+`blocked`, run `rx read <worker> --lines 200` and ask the user.
 
 To message the hypervisor or a Claude agent, use SendMessage to `rx claude-session <name>`.
 Else, or on failure, use `rx send <name> "<text>"`. See `bin/rx.md`.
