@@ -262,17 +262,34 @@ def user_runtime_dir():
     return Path(f"/run/user/{os.getuid()}")
 
 
+def check_dir_part(part, info, owned):
+    require(stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode), f"{part} is not a real directory")
+    uid = os.getuid()
+    require(info.st_uid == uid or (info.st_uid == 0 and not owned), f"{part} belongs to another user")
+    if info.st_uid != uid:
+        require(not info.st_mode & 0o022 or info.st_mode & stat.S_ISVTX,
+                f"{part} can be changed by other users and has no sticky bit")
+
+
 def claim_dir(path):
-    path = Path(path)
+    path = Path(os.path.abspath(path))
     require(not path.is_symlink(), f"{path} is not a real directory")
-    require(Path(os.path.realpath(path)) == Path(os.path.abspath(path)), f"{path} has a symlink in its path")
-    try:
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        info = path.lstat()
-    except OSError as error:
-        raise SandboxError(f"cannot make {path}: {error.strerror}") from error
-    require(stat.S_ISDIR(info.st_mode), f"{path} is not a real directory")
-    require(info.st_uid == os.getuid(), f"{path} belongs to another user")
+    require(Path(os.path.realpath(path)) == path, f"{path} has a symlink in its path")
+    for part in (*reversed(path.parents), path):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            try:
+                part.mkdir(mode=0o700)
+                info = part.lstat()
+            except OSError as error:
+                raise SandboxError(f"cannot make {part}: {error.strerror}") from error
+            owned = True
+        except OSError as error:
+            raise SandboxError(f"cannot read {part}: {error.strerror}") from error
+        else:
+            owned = part == path
+        check_dir_part(part, info, owned)
     if stat.S_IMODE(info.st_mode) != 0o700:
         path.chmod(0o700)
     return path
@@ -307,8 +324,9 @@ def stored_config():
             row = db.execute("SELECT RunRoot, TmpDir, GraphRoot, VolumeDir FROM DBConfig").fetchone()
     except sqlite3.Error as error:
         raise stored_store_error(database, f"sqlite cannot read its DBConfig row ({error})") from error
-    if not row or not all(isinstance(value, str) and value.startswith("/") for value in row[:2]):
-        raise stored_store_error(database, "its DBConfig row has no absolute run root and tmp dir")
+    if not row or not all(isinstance(value, str) and value.startswith("/") for value in row):
+        raise stored_store_error(database, "its DBConfig row lacks an absolute run root, tmp dir, graph root, "
+                                           "or volume path")
     return database, *row
 
 
@@ -327,7 +345,7 @@ def podman_run_dirs():
     storage = sandbox_storage_dir()
     for name, value, wanted in (("graph root", graph_root, storage / "graph"),
                                 ("volume path", volume_dir, storage / "volumes")):
-        if value and value != str(wanted):
+        if value != str(wanted):
             raise stored_store_error(database, f"it stores {name} {value}, and hc-sandbox passes {wanted}")
     try:
         return claim_dir(run_root), claim_dir(tmp_dir)
