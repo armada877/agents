@@ -28,6 +28,9 @@ WATCH_IDLE_EXIT = 1800
 EXIT_CODES = {"usage": 2, "not_found": 3, "needs_target": 7, "blocked": 9, "name_taken": 10,
               "finished": 11, "live": 12, "peer_down": 13, "timeout": 124, "rex": 1}
 PEER_PROBE_TIMEOUT = 5
+SEND_TIMEOUT = 600
+DETACH_SEND_TIMEOUT = 3600
+SEND_FAILURE_LOG = "send-failures.log"
 HOST = None
 IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 
@@ -335,12 +338,12 @@ def deliver(record, text):
     rex("block", "send-key", "-s", record["session_id"], "-b", record["block_id"], "enter")
 
 
-def send_when_ready(record, text, force, timeout, interval):
+def send_when_ready(record, text, force, timeout, interval, wait_blocked=False):
     deadline = time.monotonic() + timeout
     previous = False
     while True:
         is_ready, observation = ready(record)
-        if state_of(observation) == "blocked" and not force:
+        if state_of(observation) == "blocked" and not force and not wait_blocked:
             raise RxError("blocked", f"{label(record)} is blocked: read it, then ask the user")
         if force or (is_ready and (previous or state_of(observation) is None)):
             deliver(record, text)
@@ -487,7 +490,8 @@ def detached_send_command(args):
     command = [sys.executable, str(Path(__file__).resolve())]
     if HOST:
         command += ["--host", HOST]
-    command += ["send", args.target, args.text, "--timeout", str(args.timeout), "--interval", str(args.interval)]
+    command += ["send", args.target, args.text, "--timeout", str(send_timeout(args)), "--interval", str(args.interval),
+                "--wait-blocked"]
     if args.raw:
         command.append("--raw")
     if args.force:
@@ -499,20 +503,46 @@ def command_send_detached(args, record):
     observation = observe(record)
     if not observation["exists"]:
         raise RxError("finished", f"{label(record)} is gone")
-    if state_of(observation) == "blocked" and not args.force:
-        raise RxError("blocked", f"{label(record)} is blocked: read it, then ask the user")
     child = subprocess.Popen(detached_send_command(args), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True, env=rex_environment())
     print_json({"queued": True, "target": label(record), "pid": child.pid})
     return 0
 
 
-def command_send(args):
+def send_timeout(args):
+    if args.timeout is not None:
+        return args.timeout
+    return DETACH_SEND_TIMEOUT if args.detach else SEND_TIMEOUT
+
+
+def log_send_failure(args, error):
+    entry = {"time": now(), "target": args.target, "kind": error.kind, "message": str(error)}
+    path = rx_state.state_home() / "rx" / SEND_FAILURE_LOG
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with path.open("a") as stream:
+            stream.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass
+
+
+def deliver_when_ready(args):
     record = resolve(args.target)
-    if args.detach:
-        return command_send_detached(args, record)
-    send_when_ready(record, tagged(record, args.text, args.raw), args.force, args.timeout, args.interval)
+    send_when_ready(record, tagged(record, args.text, args.raw), args.force, send_timeout(args), args.interval,
+                    args.wait_blocked)
     return 0
+
+
+def command_send(args):
+    if args.detach:
+        return command_send_detached(args, resolve(args.target))
+    if not args.wait_blocked:
+        return deliver_when_ready(args)
+    try:
+        return deliver_when_ready(args)
+    except RxError as error:
+        log_send_failure(args, error)
+        raise
 
 
 def command_keys(args):
@@ -792,7 +822,8 @@ def parser():
     send.add_argument("--raw", action="store_true", help="do not add the <rx from=...> tag")
     send.add_argument("--force", action="store_true", help="send now, also to a blocked agent")
     send.add_argument("--detach", action="store_true", help="queue the send in a background process and return at once")
-    send.add_argument("--timeout", type=float, default=600)
+    send.add_argument("--wait-blocked", action="store_true", help=argparse.SUPPRESS)
+    send.add_argument("--timeout", type=float, default=None, help="seconds to wait; default 600, or 3600 with --detach")
     send.add_argument("--interval", type=float, default=2)
     send.set_defaults(func=command_send)
 

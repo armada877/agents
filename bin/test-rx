@@ -153,6 +153,33 @@ class SendTests(Base):
             rx.send_when_ready(self.child, "task", True, 60, 1)
         deliver.assert_called_once()
 
+    def test_wait_blocked_delivers_when_the_agent_turns_idle(self):
+        states = iter([seen("blocked"), seen("blocked"), seen("idle"), seen("idle"), seen("idle")])
+        with (patch.object(rx, "observe", side_effect=lambda _: next(states)),
+              patch.object(rx, "capture", return_value="❯ "),
+              patch.object(rx, "deliver") as deliver):
+            rx.send_when_ready(self.child, "task", False, 60, 1, wait_blocked=True)
+        deliver.assert_called_once_with(self.child, "task")
+
+    def test_wait_blocked_does_not_paste_into_a_draft(self):
+        states = iter([seen("blocked")] + [seen("idle")] * 6)
+        screens = iter(["❯ draft", "❯ draft", "❯ ", "❯ "])
+        with (patch.object(rx, "observe", side_effect=lambda _: next(states)),
+              patch.object(rx, "capture", side_effect=lambda _: next(screens)),
+              patch.object(rx, "deliver") as deliver):
+            rx.send_when_ready(self.child, "task", False, 60, 1, wait_blocked=True)
+        deliver.assert_called_once()
+
+    def test_wait_blocked_times_out_while_blocked(self):
+        clock = iter(range(0, 100, 5))
+        with (patch.object(rx, "observe", return_value=seen("blocked")), patch.object(rx, "capture", return_value=""),
+              patch.object(rx.time, "monotonic", side_effect=lambda: next(clock)),
+              patch.object(rx, "deliver") as deliver):
+            with self.assertRaises(rx.RxError) as caught:
+                rx.send_when_ready(self.child, "task", False, 10, 1, wait_blocked=True)
+        self.assertEqual(caught.exception.kind, "timeout")
+        deliver.assert_not_called()
+
     def test_timeout(self):
         clock = iter(range(0, 100, 5))
         with (patch.object(rx, "observe", return_value=seen("working")),
@@ -181,7 +208,8 @@ class DetachTests(Base):
         self.save(record(PARENT, "o-a"), record(CHILD, "w-a", parent=PARENT))
 
     def args(self, **extra):
-        values = dict(target="o-a", text="REPORT: x", raw=False, force=False, detach=True, timeout=600, interval=2)
+        values = dict(target="o-a", text="REPORT: x", raw=False, force=False, detach=True, wait_blocked=False,
+                      timeout=600, interval=2)
         values.update(extra)
         return SimpleNamespace(**values)
 
@@ -214,12 +242,20 @@ class DetachTests(Base):
         self.assertIn("--force", command)
         self.assertEqual(command[command.index("--timeout") + 1], "30")
 
-    def test_blocked_target_fails_before_detach(self):
-        with patch.object(rx, "observe", return_value=seen("blocked")), patch.object(rx.subprocess, "Popen") as popen:
-            with self.assertRaises(rx.RxError) as caught:
-                rx.command_send(self.args())
-        self.assertEqual(caught.exception.kind, "blocked")
-        popen.assert_not_called()
+    def test_blocked_target_is_queued_with_wait_blocked(self):
+        code, printed, popen, _ = self.run_detached(self.args(), seen("blocked"))
+        self.assertEqual(code, 0)
+        self.assertTrue(printed["queued"])
+        self.assertIn("--wait-blocked", popen.call_args.args[0])
+
+    def test_default_timeout_is_3600(self):
+        _, _, popen, _ = self.run_detached(self.args(timeout=None), seen("idle"))
+        command = popen.call_args.args[0]
+        self.assertEqual(command[command.index("--timeout") + 1], "3600")
+        self.assertEqual(rx.DETACH_SEND_TIMEOUT, 3600)
+
+    def test_plain_send_default_timeout_is_600(self):
+        self.assertEqual(rx.send_timeout(self.args(detach=False, timeout=None)), 600)
 
     def test_force_detaches_to_a_blocked_target(self):
         code, printed, popen, _ = self.run_detached(self.args(force=True), seen("blocked"))
@@ -232,6 +268,54 @@ class DetachTests(Base):
                 rx.command_send(self.args())
         self.assertEqual(caught.exception.kind, "finished")
         popen.assert_not_called()
+
+
+class BackgroundFailureTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.save(record(PARENT, "o-a"), record(CHILD, "w-a", parent=PARENT))
+        self.log = state.state_home() / "rx" / rx.SEND_FAILURE_LOG
+
+    def args(self, **extra):
+        values = dict(target="o-a", text="REPORT: x", raw=False, force=False, detach=False, wait_blocked=True,
+                      timeout=10, interval=1)
+        values.update(extra)
+        return SimpleNamespace(**values)
+
+    def test_blocked_through_timeout_logs_one_json_line(self):
+        clock = iter(range(0, 100, 5))
+        with (patch.object(rx, "observe", return_value=seen("blocked")), patch.object(rx, "capture", return_value=""),
+              patch.object(rx.time, "monotonic", side_effect=lambda: next(clock)),
+              patch.object(rx, "deliver") as deliver):
+            with self.assertRaises(rx.RxError):
+                rx.command_send(self.args())
+        deliver.assert_not_called()
+        lines = self.log.read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        entry = json.loads(lines[0])
+        self.assertEqual(sorted(entry), ["kind", "message", "target", "time"])
+        self.assertEqual((entry["kind"], entry["target"]), ("timeout", "o-a"))
+
+    def test_gone_target_logs_a_failure(self):
+        with patch.object(rx, "observe", return_value=seen(exists=False)):
+            with self.assertRaises(rx.RxError):
+                rx.command_send(self.args())
+        self.assertEqual(json.loads(self.log.read_text())["kind"], "finished")
+
+    def test_delivery_logs_nothing(self):
+        with (patch.object(rx, "observe", return_value=seen("idle")), patch.object(rx, "capture", return_value="❯ "),
+              patch.object(rx, "deliver")):
+            self.assertEqual(rx.command_send(self.args()), 0)
+        self.assertFalse(self.log.exists())
+
+    def test_plain_send_still_refuses_blocked_and_logs_nothing(self):
+        with patch.object(rx, "observe", return_value=seen("blocked")), patch.object(rx, "capture", return_value=""), \
+                patch.object(rx, "deliver") as deliver:
+            with self.assertRaises(rx.RxError) as caught:
+                rx.command_send(self.args(wait_blocked=False))
+        self.assertEqual(caught.exception.kind, "blocked")
+        deliver.assert_not_called()
+        self.assertFalse(self.log.exists())
 
 
 class RunTests(Base):
