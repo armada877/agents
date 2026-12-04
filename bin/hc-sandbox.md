@@ -181,10 +181,10 @@ gives each `podman` command its own folders:
 | Images and containers | `~/.local/share/hc-sandbox/graph` |
 | Volumes | `~/.local/share/hc-sandbox/volumes` |
 | Networks | `~/.local/share/hc-sandbox/networks` |
-| Run state, runtime folder | `/run/user/<uid>/hc-sandbox`, or `/tmp/hc-sandbox-<uid>` |
+| Run state, runtime folder | `/run/user/<uid>/hc-sandbox`, or `hc-sandbox-<uid>` in the real path of the system temp folder (`/tmp` on Linux) |
 
 hc-sandbox uses `/run/user/<uid>` only when it is a mount point of the user with mode 0700, as systemd-logind makes
-it. A plain folder there is lost on a restart, so hc-sandbox uses `/tmp/hc-sandbox-<uid>`.
+it. A plain folder there is lost on a restart, so hc-sandbox uses that temp folder.
 
 If `graph/db.sql` stores another run root, that run root wins. If it stores a graph root or volume path that differs
 from the one hc-sandbox passes, a run root that hc-sandbox cannot use, or a `db.sql` that sqlite cannot read, the error names the database and the
