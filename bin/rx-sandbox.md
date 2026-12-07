@@ -40,7 +40,17 @@ See [the storage decision](rx-sandbox-storage.md).
 
 ## Engine
 
-Podman is the default. The user picks the engine for the machine in
+Podman is the default. Use the `--engine` option to pick the engine for one
+command. Put it before the command:
+
+```sh
+rx-sandbox --engine docker build
+rx-sandbox --engine podman build
+```
+
+The order of choice is: the `--engine` option, then the `RX_SANDBOX_ENGINE`
+variable, then the `engine` key of the settings file, then Podman. To set
+the engine for the machine, use
 `${XDG_CONFIG_HOME:-~/.config}/hc/sandbox.toml`:
 
 ```toml
@@ -48,6 +58,7 @@ engine = "docker"
 ```
 
 The `RX_SANDBOX_ENGINE` variable, `podman` or `docker`, overrides the file.
+The `--engine` option overrides both.
 The optional `dns` key sets the Docker build resolver. See the build network.
 The wrapper refuses other values and unknown keys. The commands, the config
 file, and the limits are the same for each engine. The sections below give

@@ -347,6 +347,22 @@ class PinnedWorktreeTests(unittest.TestCase):
 
 
 class ArgumentTests(unittest.TestCase):
+    def test_engine_flag_comes_before_the_command(self):
+        for engine in module.ENGINES:
+            with self.subTest(engine=engine):
+                self.assertEqual(module.parse_args(["--engine", engine, "build"]).engine, engine)
+        self.assertIsNone(module.parse_args(["build"]).engine)
+
+    def test_engine_flag_refuses_an_unknown_engine(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            module.parse_args(["--engine", "lxc", "build"])
+
+    def test_help_shows_the_engine_flag(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            module.parse_args(["--help"])
+        self.assertIn("--engine {podman,docker}", out.getvalue())
+
     def test_publish_takes_no_address(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             module.parse_args(["up", "--publish", "0.0.0.0:8080"])
@@ -768,6 +784,7 @@ class EngineTests(unittest.TestCase):
     def setUp(self):
         module.engine.cache_clear()
         self.addCleanup(module.engine.cache_clear)
+        self.addCleanup(module.select_engine, None)
         self.config = tempfile.TemporaryDirectory()
         self.addCleanup(self.config.cleanup)
         environ = unittest.mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self.config.name})
@@ -798,6 +815,29 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(module.engine_name(), "docker")
             with unittest.mock.patch.dict(os.environ, {"RX_SANDBOX_ENGINE": "podman"}):
                 self.assertEqual(module.engine_name(), "podman")
+
+    def test_flag_wins_over_the_variable_and_the_file(self):
+        self.write_settings('engine = "podman"\n')
+        with unittest.mock.patch.dict(os.environ, {module.ENGINE_VARIABLE: "podman"}):
+            module.select_engine("docker")
+            self.assertEqual(module.engine().name, "docker")
+
+    def test_flag_replaces_an_engine_that_is_cached(self):
+        self.assertEqual(module.engine().name, "podman")
+        module.select_engine("docker")
+        self.assertEqual(module.engine().name, "docker")
+
+    def test_no_flag_keeps_the_order_of_choice(self):
+        module.select_engine(None)
+        self.write_settings('engine = "docker"\n')
+        self.assertEqual(module.engine().name, "docker")
+
+    def test_run_selects_the_flag_engine(self):
+        args = module.parse_args(["--engine", "docker", "ls"])
+        with unittest.mock.patch.object(module, "list_sandboxes", return_value=0), \
+                unittest.mock.patch.object(module, "warn_about_engine"):
+            module.run(args)
+        self.assertEqual(module.engine().name, "docker")
 
     def test_unknown_engine_is_refused(self):
         with unittest.mock.patch.dict(os.environ, {module.ENGINE_VARIABLE: "lxc"}), \

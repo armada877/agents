@@ -638,8 +638,18 @@ def read_settings(path):
     return data
 
 
+selected_engine = None
+
+
+def select_engine(name):
+    global selected_engine
+    selected_engine = name
+    engine.cache_clear()
+
+
 def engine_name():
-    name = os.environ.get(ENGINE_VARIABLE) or os.environ.get("HC_SANDBOX_ENGINE") or read_settings(settings_file()).get("engine", "podman")
+    name = (selected_engine or os.environ.get(ENGINE_VARIABLE) or os.environ.get("HC_SANDBOX_ENGINE")
+            or read_settings(settings_file()).get("engine", "podman"))
     require(name in ENGINES, f"engine must be one of {', '.join(ENGINES)}, not {name!r}")
     return name
 
@@ -969,6 +979,8 @@ def list_sandboxes():
 def parse_args(argv):
     parser = argparse.ArgumentParser(prog="rx-sandbox", description="Build, run, and test a worktree in Podman or Docker.",
                                      epilog=CONFIG_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--engine", choices=list(ENGINES),
+                        help=f"container engine; default: ${ENGINE_VARIABLE}, then the settings file, then podman")
     parser.add_argument("-C", dest="directory", default=".", help="start the search for rx-sandbox.toml here")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("build", help="build the image from the worktree")
@@ -990,6 +1002,7 @@ def warn_about_engine():
 
 
 def run(args):
+    select_engine(args.engine)
     if args.command != "build":
         warn_about_engine()
     if args.command == "ls":
