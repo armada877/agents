@@ -10,9 +10,11 @@ import json
 import os
 import pwd
 import re
+import socket
 import sqlite3
 import subprocess
 import stat
+import struct
 import sys
 import tarfile
 import time
@@ -523,7 +525,7 @@ class Docker:
         names = {option.get("name") for option in options}
         seccomp = [option for option in options if option.get("name") == "seccomp"]
         problems = []
-        if not names & {"rootless", "userns"}:
+        if not names & {"rootless", "userns"} and not daemon_in_remapped_namespace():
             problems.append("the Docker daemon runs as root with no user namespace remap")
         if not seccomp or any(option.get("profile") == "unconfined" for option in seccomp):
             problems.append("Docker has no seccomp filter")
@@ -538,6 +540,46 @@ def docker_security_options(text):
     if not isinstance(options, list) or not all(isinstance(option, str) for option in options):
         return None
     return [dict(part.split("=", 1) for part in option.split(",") if "=" in part) for option in options]
+
+
+def local_socket_path(address):
+    if not address.startswith("unix://"):
+        return None
+    return address.removeprefix("unix://") or None
+
+
+def socket_peer_pid(path):
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(5)
+            connection.connect(path)
+            credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    except OSError:
+        return 0
+    return struct.unpack("3i", credentials)[0]
+
+
+def root_is_remapped(uid_map_text):
+    for line in uid_map_text.splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[0] == "0":
+            return fields[1] != "0"
+    return False
+
+
+def process_root_is_remapped(pid):
+    try:
+        return root_is_remapped(Path(f"/proc/{pid}/uid_map").read_text())
+    except (OSError, ValueError):
+        return False
+
+
+def daemon_in_remapped_namespace():
+    path = local_socket_path(docker_host())
+    if path is None:
+        return False
+    pid = socket_peer_pid(path)
+    return pid > 0 and process_root_is_remapped(pid)
 
 
 ENGINES = {engine.name: engine for engine in (Podman, Docker)}

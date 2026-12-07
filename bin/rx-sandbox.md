@@ -59,7 +59,9 @@ runtime folder. So the Docker config of the user does not apply. The Docker
 command adds proxy settings from that config to each new container, and an
 empty config stops this. A context with TLS files does not work. If the
 daemon has no user namespace or no seccomp filter, `build` stops and the
-other commands give a warning. See the residual risks.
+other commands give a warning. A daemon on a local socket counts as having
+a user namespace when its process maps UID 0 to a non-zero UID. See the
+residual risks.
 
 ## Config file
 
@@ -228,12 +230,25 @@ file and does not write through an old link.
   `userns-remap`. If the engine does not answer, `build` stops. A Docker
   daemon that runs as root with no remap gives the builder `SYS_ADMIN` as
   host root, so `build` refuses it. The other commands only print a warning.
+- Docker has one more accepted case. The daemon can run in a user namespace
+  that the engine does not report, for example inside a Sysbox container.
+  The wrapper accepts this daemon only if all of these are true:
+  - The daemon address is a local `unix://` socket.
+  - `SO_PEERCRED` on a connection to the socket gives a process ID that is
+    not zero.
+  - In `/proc/<pid>/uid_map` of that process, UID 0 maps to a UID that is
+    not 0.
+
+  For a TCP address, an SSH address, a process ID of zero, or a map that the
+  wrapper cannot read, `build` keeps the refusal. The seccomp check applies
+  in each case.
 - The engine check reads what the engine reports. The engine can report
   seccomp support and still run a container with no filter. So the builder
   also reads `/proc/self/status` before it builds. If it has no active
   seccomp filter, the build stops. Each `RUN` step inherits this filter.
-- The checks do not measure the UID map. They do not judge the seccomp
-  profile. The engine default profile applies. A profile made for
+- The checks read the UID map only for the Docker daemon behind a local
+  socket. They do not measure the UID map of a container. They do not judge
+  the seccomp profile. The engine default profile applies. A profile made for
   `SYS_ADMIN` permits more calls than a profile for a plain step.
 - With Docker, any user of the daemon can see, stop, or change the sandbox
   containers.

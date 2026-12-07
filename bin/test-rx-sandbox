@@ -820,6 +820,9 @@ def fake_engine(calls, stdout=""):
 class DockerTests(unittest.TestCase):
     def setUp(self):
         self.sandbox = module.Sandbox(Path("/w"), module.parse_config({"name": "app", "port": 8000}))
+        patcher = unittest.mock.patch.object(module, "daemon_in_remapped_namespace", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_run_filter_loads_before_the_app_starts(self):
         calls = []
@@ -896,9 +899,80 @@ class DockerTests(unittest.TestCase):
         self.assertEqual([call[0] for call in calls], ["info"])
 
 
+class DaemonNamespaceTests(unittest.TestCase):
+    SECCOMP_ONLY = '["name=seccomp,profile=builtin"]'
+
+    def problems(self, remapped):
+        with fake_engine([], self.SECCOMP_ONLY), \
+                unittest.mock.patch.object(module, "daemon_in_remapped_namespace", return_value=remapped):
+            return module.Docker().isolation_problems()
+
+    def test_remapped_daemon_with_seccomp_is_accepted(self):
+        self.assertEqual(self.problems(True), [])
+
+    def test_unmapped_daemon_is_refused(self):
+        self.assertIn("the Docker daemon runs as root with no user namespace remap", self.problems(False))
+
+    def test_remapped_daemon_with_no_seccomp_is_refused(self):
+        with fake_engine([], '["name=seccomp,profile=unconfined"]'), \
+                unittest.mock.patch.object(module, "daemon_in_remapped_namespace", return_value=True):
+            self.assertEqual(module.Docker().isolation_problems(), ["Docker has no seccomp filter"])
+
+    def test_only_a_unix_address_is_local(self):
+        for address, path in (("unix:///var/run/docker.sock", "/var/run/docker.sock"),
+                              ("tcp://127.0.0.1:2375", None), ("ssh://host", None), ("unix://", None)):
+            with self.subTest(address=address):
+                self.assertEqual(module.local_socket_path(address), path)
+
+    def test_root_map_must_point_away_from_host_root(self):
+        for text, remapped in (("0 100000 65536\n", True),
+                               ("         0          0 4294967295\n", False),
+                               ("0 0 1000\n", False),
+                               ("1000 0 1\n", False),
+                               ("", False), ("not a map\n", False)):
+            with self.subTest(text=text):
+                self.assertEqual(module.root_is_remapped(text), remapped)
+
+    def test_unreadable_map_is_not_remapped(self):
+        self.assertFalse(module.process_root_is_remapped(2 ** 22 + 1))
+
+    def test_peer_pid_of_a_live_socket_is_the_listener(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "d.sock")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+                server.bind(path)
+                server.listen(1)
+                self.assertEqual(module.socket_peer_pid(path), os.getpid())
+
+    def test_peer_pid_is_zero_when_nothing_listens(self):
+        self.assertEqual(module.socket_peer_pid("/nonexistent/docker.sock"), 0)
+
+    def check(self, address, pid, map_text):
+        with unittest.mock.patch.object(module, "docker_host", return_value=address), \
+                unittest.mock.patch.object(module, "socket_peer_pid", return_value=pid), \
+                unittest.mock.patch.object(module, "process_root_is_remapped",
+                                           side_effect=lambda found: module.root_is_remapped(map_text)):
+            return module.daemon_in_remapped_namespace()
+
+    def test_local_socket_with_remapped_peer_is_accepted(self):
+        self.assertTrue(self.check("unix:///run/docker.sock", 42, "0 100000 65536\n"))
+
+    def test_remote_or_unknown_daemon_is_refused(self):
+        remapped = "0 100000 65536\n"
+        for address, pid, text in (("tcp://10.0.0.1:2375", 42, remapped), ("ssh://host", 42, remapped),
+                                   ("unix:///run/docker.sock", 0, remapped),
+                                   ("unix:///run/docker.sock", 42, "0 0 4294967295\n"),
+                                   ("unix:///run/docker.sock", 42, "")):
+            with self.subTest(address=address, pid=pid, text=text):
+                self.assertFalse(self.check(address, pid, text))
+
+
 class BuildIsolationTests(unittest.TestCase):
     def setUp(self):
         self.sandbox = module.Sandbox(Path("/w"), module.parse_config({"name": "app", "port": 8000}))
+        patcher = unittest.mock.patch.object(module, "daemon_in_remapped_namespace", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def assert_build_stops(self, engine, answer, returncode, message):
         calls = []
