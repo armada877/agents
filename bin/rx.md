@@ -4,6 +4,10 @@
 of `hc` that the agent skills use. It calls the `rex` CLI. It needs Rex
 0.1.0-preview.25 or later. `[test: rex whoami, preview.25]`
 
+For the `rex` CLI itself, use the `/rex` skill. Install it with
+`rex skill setup`. If it is missing, run `rex whoami --json` and `rex --help`.
+This file covers only `rx`.
+
 ## Concepts
 
 - A terminal is one Rex block. `$REX_BLOCK` is your address.
