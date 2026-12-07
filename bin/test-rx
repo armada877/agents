@@ -23,6 +23,7 @@ state = rx.rx_state
 PARENT = "block:00000000-0000-0000-0000-00000000000a"
 CHILD = "block:00000000-0000-0000-0000-00000000000b"
 OTHER = "block:00000000-0000-0000-0000-00000000000c"
+REPLACEMENT = "block:00000000-0000-0000-0000-00000000000d"
 
 
 def seen(state_name=None, exists=True, last_exit=None, app="probe", pid=None):
@@ -228,7 +229,7 @@ class DetachTests(Base):
         self.assertEqual(printed, {"queued": True, "target": "o-a", "pid": 4242})
         send.assert_not_called()
         command = popen.call_args.args[0]
-        self.assertEqual(command[2:5], ["send", "o-a", "REPORT: x"])
+        self.assertEqual(command[2:7], ["send", PARENT, "REPORT: x", "--log-target", "o-a"])
         self.assertNotIn("--detach", command)
         options = popen.call_args.kwargs
         self.assertTrue(options["start_new_session"])
@@ -261,6 +262,25 @@ class DetachTests(Base):
         code, printed, popen, _ = self.run_detached(self.args(force=True), seen("blocked"))
         self.assertTrue(printed["queued"])
         popen.assert_called_once()
+
+    def test_child_targets_the_checked_block_after_a_same_name_restart(self):
+        _, _, popen, _ = self.run_detached(self.args(), seen("idle"))
+        command = popen.call_args.args[0]
+        self.save(record(REPLACEMENT, "o-a", created_at="2001-01-01T00:00:00+00:00"))
+        child_args = rx.parser().parse_args(command[2:])
+        self.assertEqual(child_args.target, PARENT)
+        self.assertEqual(rx.resolve(child_args.target)["block_id"], PARENT)
+        self.assertEqual(rx.resolve("o-a")["block_id"], REPLACEMENT)
+
+    def test_child_fails_and_logs_the_name_when_the_block_is_gone(self):
+        _, _, popen, _ = self.run_detached(self.args(), seen("idle"))
+        child_args = rx.parser().parse_args(popen.call_args.args[0][2:])
+        log = state.state_home() / "rx" / rx.SEND_FAILURE_LOG
+        with patch.object(rx, "observe", return_value=seen(exists=False)), patch.object(rx, "deliver") as deliver:
+            with self.assertRaises(rx.RxError):
+                rx.command_send(child_args)
+        deliver.assert_not_called()
+        self.assertEqual(json.loads(log.read_text())["target"], "o-a")
 
     def test_gone_target_fails_before_detach(self):
         with patch.object(rx, "observe", return_value=seen(exists=False)), patch.object(rx.subprocess, "Popen") as popen:
@@ -650,6 +670,15 @@ class PeerTests(Base):
         with patch.object(rx.subprocess, "run", side_effect=self.session_with_two_blocks({"block:agent": "claude-code"})):
             rx.HOST = "peer"
             self.assertEqual(rx.resolve("h")["block_id"], "block:agent")
+
+    def test_host_detached_child_command_resolves_a_block_id(self):
+        with patch.object(rx.subprocess, "run", side_effect=self.session_with_two_blocks({"block:agent": "claude-code"})):
+            rx.HOST = "peer"
+            record = rx.resolve("h")
+            args = SimpleNamespace(target="h", text="x", raw=False, force=False, timeout=60, interval=2, detach=True)
+            command = rx.detached_send_command(args, record)
+            self.assertEqual(command[command.index("send") + 1], "block:agent")
+            self.assertEqual(rx.resolve("block:agent")["block_id"], "block:agent")
 
     def test_host_session_label_with_no_agent_block_is_a_usage_error(self):
         with patch.object(rx.subprocess, "run", side_effect=self.session_with_two_blocks({})):
