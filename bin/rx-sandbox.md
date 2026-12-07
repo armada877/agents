@@ -175,8 +175,10 @@ the code from its image. Rebuild to change it.
 Docker has no pods. A Docker internal network also lets a container connect
 to host services on its gateway address. So the wrapper makes its own pod:
 
-1. A holder container joins an internal network, with the pod name as its
-   host name and the published port. It has no capabilities and only waits.
+1. A holder container joins a network, with the pod name as its host name
+   and the published port. It has no capabilities and only waits. The
+   network is internal. With `up --publish`, Docker cannot publish a port
+   from an internal network. So the network is then a normal bridge network.
 2. A second container joins the network namespace of the holder with only
    `NET_ADMIN`. It loads `rx-sandbox.d/run.nft` and stops.
 3. The app and the browser join the network namespace of the holder.
@@ -185,6 +187,9 @@ The rules accept replies and connections to the addresses of the namespace.
 They refuse each other new outgoing connection, also to the gateway. They
 refuse the Docker DNS server at `127.0.0.11`. The app and the browser have no
 `NET_ADMIN`, so they cannot change the rules.
+
+The bridge gateway is not an address of the namespace. So the rules refuse
+it, as they refuse each host address. A test checks this.
 
 The browser container has headless Chromium. The wrapper copies each
 screenshot from the browser into `.rx-sandbox/out/` in the worktree. Git
@@ -278,6 +283,11 @@ file and does not write through an old link.
   `SYS_ADMIN` permits more calls than a profile for a plain step.
 - With Docker, any user of the daemon can see, stop, or change the sandbox
   containers.
+- With Docker and `up --publish`, the run step has a normal bridge network
+  and one egress lock, `run.nft`. Without `--publish`, the network is
+  internal and `run.nft` is the second lock. The holder container has no
+  filter between its start and the load of the rules. It only waits, and
+  the app and the browser start after the load.
 
 - The build step can send data to any public address. A build can leak the
   worktree contents.

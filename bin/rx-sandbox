@@ -493,7 +493,8 @@ class Docker:
     def create_run_network(self, sandbox, ports):
         image = asset_tag("egress")
         require(exists("image", image), "no egress image: run rx-sandbox build first")
-        run_engine("network", "create", "--internal", *sandbox.labels(), sandbox.network, quiet=True)
+        isolation = [] if ports else ["--internal"]
+        run_engine("network", "create", *isolation, *sandbox.labels(), sandbox.network, quiet=True)
         run_engine("run", "--detach", "--name", sandbox.infra, *sandbox.labels(), "--network", sandbox.network,
                    "--hostname", sandbox.pod, *ports, *HARDENING, *LIMITS, *self.helper_log_args(),
                    "--entrypoint", "sleep", image, "infinity", quiet=True)

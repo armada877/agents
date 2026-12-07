@@ -4,6 +4,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 import contextlib
+import errno
 import io
 import json
 import os
@@ -864,11 +865,25 @@ class DockerTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def create_network(self, ports):
+        calls = []
+        with fake_engine(calls), unittest.mock.patch.object(module, "exists", return_value=True):
+            module.Docker().create_run_network(self.sandbox, ports)
+        return calls
+
+    def test_network_is_internal_when_nothing_is_published(self):
+        self.assertEqual(self.create_network([])[0],
+                         ("network", "create", "--internal", *self.sandbox.labels(), self.sandbox.network))
+
+    def test_network_is_a_normal_bridge_when_a_port_is_published(self):
+        self.assertEqual(self.create_network(["--publish", "127.0.0.1::8000"])[0],
+                         ("network", "create", *self.sandbox.labels(), self.sandbox.network))
+
     def test_run_filter_loads_before_the_app_starts(self):
         calls = []
         with fake_engine(calls), unittest.mock.patch.object(module, "exists", return_value=True):
             app, browser = module.Docker().create_run_network(self.sandbox, ["--publish", "127.0.0.1::8000"])
-        self.assertEqual(calls[0], ("network", "create", "--internal", *self.sandbox.labels(), self.sandbox.network))
+        self.assertEqual(calls[0], ("network", "create", *self.sandbox.labels(), self.sandbox.network))
         infra, run_filter = calls[1], calls[2]
         self.assertEqual(infra[infra.index("--name") + 1], self.sandbox.infra)
         self.assertEqual(infra[infra.index("--network") + 1], self.sandbox.network)
@@ -1322,6 +1337,22 @@ class EscapeTests(unittest.TestCase):
         states = probe_states(result.stdout)
         for target in [*self.blocked, self.public]:
             self.assertEqual(states.get(target), "closed", target)
+
+    @unittest.skipUnless(module.engine_name() == "docker", "only Docker makes a bridge network for a published port")
+    def test_run_cannot_reach_the_bridge_gateway(self):
+        network = module.Sandbox(self.worktree.resolve(), module.parse_config(
+            module.tomllib.loads((self.worktree / "rx-sandbox.toml").read_text()))).network
+        gateway = module.run_engine("network", "inspect", "--format", "{{(index .IPAM.Config 0).Gateway}}", network,
+                                    capture=True).stdout.strip()
+        with socket.socket() as listener:
+            listener.bind((gateway, 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            with socket.create_connection((gateway, port), timeout=3):
+                pass
+            code, output = self.run_in_app(
+                f"import socket,sys; s=socket.socket(); s.settimeout(3); sys.exit(s.connect_ex(({gateway!r}, {port})))")
+        self.assertIn(code, (errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ETIMEDOUT), output)
 
     def test_home_files_are_absent(self):
         home = Path.home()
