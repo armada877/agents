@@ -89,7 +89,7 @@ status: done | needs-input | failed | in-progress
 Then send your owner one line. End your turn:
 
 ```sh
-rx send <owner> "REPORT: <report path> status=<status>"
+rx send --detach <owner> "REPORT: <report path> status=<status>"
 ```
 
 If rx fails, end your turn.
