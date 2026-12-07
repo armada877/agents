@@ -906,8 +906,9 @@ class DockerTests(unittest.TestCase):
         self.assertEqual(asked, [self.sandbox.infra])
         self.assertIn("http://127.0.0.1:41234/", output.getvalue())
 
-    def test_egress_uses_a_public_resolver(self):
-        args = module.Docker().egress_network_args()
+    def test_egress_uses_a_public_resolver_by_default(self):
+        with unittest.mock.patch.object(module, "settings_file", return_value=Path("/nonexistent/sandbox.toml")):
+            args = module.Docker().egress_network_args()
         self.assertFalse(module.ipaddress.ip_address(args[args.index("--dns") + 1]).is_private)
 
     def test_list_shows_one_row_for_each_sandbox(self):
