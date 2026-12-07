@@ -51,9 +51,10 @@ BUILD_SCRIPT = (
 )
 ENGINE_ENV_KEYS = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TERM")
 DOCKER_DNS = "9.9.9.9"
+DNS_ENV = "RX_SANDBOX_DNS"
 ENGINE_VARIABLE = "RX_SANDBOX_ENGINE"
 LEGACY_CONFIG_FILE = "hc-sandbox.toml"
-SETTINGS_KEYS = {"engine"}
+SETTINGS_KEYS = {"engine", "dns"}
 CONFIG_HELP = """config: put rx-sandbox.toml in the worktree root. Only name is required.
 
   name = "my-app"
@@ -424,6 +425,9 @@ class Podman:
     def egress_network_args(self):
         return ["--network", PASTA_NETWORK, "--dns", PASTA_DNS]
 
+    def egress_setup_args(self):
+        return []
+
     def create_run_network(self, sandbox, ports):
         run_engine("network", "create", "--internal", "--disable-dns", *sandbox.labels(), sandbox.network, quiet=True)
         run_engine("pod", "create", "--name", sandbox.pod, "--hostname", sandbox.pod, "--network", sandbox.network,
@@ -480,7 +484,11 @@ class Docker:
         return ["build", *asset_build_tail(kind, tag)]
 
     def egress_network_args(self):
-        return ["--network", "bridge", "--dns", DOCKER_DNS]
+        return ["--network", "bridge", "--dns", str(configured_dns())]
+
+    def egress_setup_args(self):
+        dns = configured_dns()
+        return [] if dns.is_global else ["--env", f"{DNS_ENV}={dns}"]
 
     def create_run_network(self, sandbox, ports):
         image = asset_tag("egress")
@@ -599,6 +607,20 @@ def empty_docker_config():
     path = sandbox_runtime_dir() / "docker-config"
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     return path
+
+
+def parse_dns(value):
+    try:
+        address = ipaddress.ip_address(value) if isinstance(value, str) else None
+    except ValueError:
+        address = None
+    require(address is not None and not getattr(address, "scope_id", None),
+            f"dns must be one IPv4 or IPv6 address, not {value!r}")
+    return address
+
+
+def configured_dns():
+    return parse_dns(read_settings(settings_file()).get("dns", DOCKER_DNS))
 
 
 def settings_file():
@@ -721,8 +743,8 @@ def egress_filter(sandbox):
                *engine().helper_log_args(), "--dns-search", ".", *HARDENING, *LIMITS, "--entrypoint", "sleep", image, "infinity", quiet=True)
     try:
         run_engine("run", "--rm", *sandbox.labels(), "--network", f"container:{sandbox.egress}",
-                   *engine().helper_log_args(), "--cap-drop", "all", "--cap-add", "NET_ADMIN", "--security-opt", "no-new-privileges", *LIMITS, image,
-                   *host_addresses(), quiet=True)
+                   *engine().helper_log_args(), "--cap-drop", "all", "--cap-add", "NET_ADMIN", "--security-opt", "no-new-privileges", *LIMITS,
+                   *engine().egress_setup_args(), image, *host_addresses(), quiet=True)
         yield
     finally:
         remove_container(sandbox.egress)

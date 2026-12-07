@@ -48,6 +48,7 @@ engine = "docker"
 ```
 
 The `RX_SANDBOX_ENGINE` variable, `podman` or `docker`, overrides the file.
+The optional `dns` key sets the Docker build resolver. See the build network.
 The wrapper refuses other values and unknown keys. The commands, the config
 file, and the limits are the same for each engine. The sections below give
 the differences.
@@ -139,6 +140,20 @@ address of the host. IPv6 traffic must go to `2000::/3`. The builder has no
 With Podman, DNS goes to the `pasta` forwarder at `169.254.1.1`, and from
 there to the host resolver. With Docker, DNS goes to the public resolver
 `9.9.9.9`. The filter accepts it as a public address.
+
+With Docker, the user can set another resolver with the `dns` key in the
+settings file. The value is one IPv4 or IPv6 address:
+
+```toml
+engine = "docker"
+dns = "192.0.2.53"
+```
+
+The wrapper refuses any other value. The build uses this address for DNS. If
+the address is not public, the filter accepts UDP and TCP port 53 to this one
+address, before it refuses private addresses. It accepts no other port and no
+other private address. If the address is public, the filter adds no
+exception. Podman ignores the key.
 
 ### The run step
 
@@ -257,7 +272,9 @@ file and does not write through an old link.
   worktree contents.
 - With Podman, DNS in the build step uses the host resolver. A build can
   resolve tailnet names. It cannot connect to them. With Docker, DNS goes to
-  `9.9.9.9`, so that resolver sees each name that a build looks up.
+  `9.9.9.9`, so that resolver sees each name that a build looks up. If the
+  user sets `dns` to a private address, a build can look up internal names
+  but cannot connect to them. The resolver of the user sees each name.
 - The app can write to the cache volume. Each worktree has its own cache
   volume and layer store.
 - The builder has `SYS_ADMIN` and `SYS_CHROOT` in the user namespace of the

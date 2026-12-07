@@ -899,6 +899,81 @@ class DockerTests(unittest.TestCase):
         self.assertEqual([call[0] for call in calls], ["info"])
 
 
+class DnsSettingTests(unittest.TestCase):
+    def configured(self, text):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Path(directory) / "sandbox.toml"
+            if text is not None:
+                settings.write_text(text)
+            with unittest.mock.patch.object(module, "settings_file", return_value=settings):
+                return module.configured_dns()
+
+    def test_dns_defaults_to_the_public_resolver(self):
+        self.assertEqual(str(self.configured(None)), module.DOCKER_DNS)
+
+    def test_dns_accepts_one_address(self):
+        for value in ("192.0.2.53", "2001:db8::53", "9.9.9.9"):
+            with self.subTest(value=value):
+                self.assertEqual(str(self.configured(f'dns = "{value}"\n')), value)
+
+    def test_dns_refuses_anything_else(self):
+        for value in ('"ns.example.test"', '"192.0.2.53, 192.0.2.54"', '"192.0.2.0/24"', '"1.1.1.1 }; flush ruleset"',
+                      '"fe80::1%eth0"', '"192.0.2.53\\n"', "53", '["192.0.2.53"]', '""'):
+            with self.subTest(value=value), self.assertRaisesRegex(module.SandboxError, "dns must be"):
+                self.configured(f"dns = {value}\n")
+
+    def test_dns_is_a_known_settings_key(self):
+        self.assertIn("dns", module.SETTINGS_KEYS)
+
+    def test_docker_sends_dns_to_the_egress_network(self):
+        for address in ("192.0.2.53", "9.9.9.9"):
+            with self.subTest(address=address), unittest.mock.patch.object(
+                    module, "configured_dns", return_value=module.ipaddress.ip_address(address)):
+                args = module.Docker().egress_network_args()
+                self.assertEqual(args[args.index("--dns") + 1], address)
+
+    def test_only_a_non_public_resolver_gets_a_filter_exception(self):
+        for address, expected in (("192.0.2.53", ["--env", "RX_SANDBOX_DNS=192.0.2.53"]), ("9.9.9.9", []), ("10.1.2.3", ["--env", "RX_SANDBOX_DNS=10.1.2.3"]),
+                                  ("fd00::53", ["--env", "RX_SANDBOX_DNS=fd00::53"])):
+            with self.subTest(address=address), unittest.mock.patch.object(
+                    module, "configured_dns", return_value=module.ipaddress.ip_address(address)):
+                self.assertEqual(module.Docker().egress_setup_args(), expected)
+
+    def test_podman_never_gets_a_filter_exception(self):
+        self.assertEqual(module.Podman().egress_setup_args(), [])
+
+    def test_egress_setup_passes_the_exception_before_the_image(self):
+        calls = []
+        sandbox = module.Sandbox(Path("/w"), module.parse_config({"name": "app", "port": 8000}))
+        with fake_engine(calls), unittest.mock.patch.object(module, "engine", return_value=module.Docker()), \
+                unittest.mock.patch.object(module, "configured_dns",
+                                           return_value=module.ipaddress.ip_address("10.1.2.3")), \
+                unittest.mock.patch.object(module, "ensure_asset_image", return_value="egress-image"), \
+                unittest.mock.patch.object(module, "remove_container"), \
+                unittest.mock.patch.object(module, "host_addresses", return_value=[]):
+            with module.egress_filter(sandbox):
+                pass
+        setup = calls[1]
+        self.assertLess(setup.index("RX_SANDBOX_DNS=10.1.2.3"), setup.index("egress-image"))
+
+    def test_egress_rules_accept_dns_only_on_port_53_before_the_private_refusal(self):
+        rules = (module.ASSETS / "egress.nft").read_text().splitlines()
+        refusal = next(index for index, line in enumerate(rules) if "0.0.0.0/8" in line and "reject" in line)
+        refusal6 = next(index for index, line in enumerate(rules) if "!= 2000::/3" in line)
+        accept4 = next(index for index, line in enumerate(rules) if "@dns4" in line and "accept" in line)
+        accept6 = next(index for index, line in enumerate(rules) if "@dns6" in line and "accept" in line)
+        self.assertLess(accept4, refusal)
+        self.assertLess(accept6, refusal6)
+        for index in (accept4, accept6):
+            self.assertIn("th dport 53", rules[index])
+
+    def test_start_script_adds_only_the_validated_address(self):
+        script = (module.ASSETS / "egress-start.sh").read_text()
+        self.assertIn('"{ $RX_SANDBOX_DNS }"', script)
+        self.assertIn("dns4", script)
+        self.assertIn("dns6", script)
+
+
 class DaemonNamespaceTests(unittest.TestCase):
     SECCOMP_ONLY = '["name=seccomp,profile=builtin"]'
 
