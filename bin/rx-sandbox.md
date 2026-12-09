@@ -213,7 +213,7 @@ label and an `hcsb-` name.
 ### The worktree
 
 The worktree must be a folder at least two levels under
-`~/Work/.worktrees`. During the move, it also accepts `~/.herdr/worktrees`.
+`~/Work/.worktrees`.
 The wrapper finds the home folder in the user database,
 not in `HOME`. It opens the worktree one time, and checks the real path of
 that open folder. Later steps use only this open folder. It reads the config

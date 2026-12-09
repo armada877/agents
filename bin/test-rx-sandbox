@@ -172,35 +172,47 @@ class WorktreeTests(unittest.TestCase):
         with unittest.mock.patch.object(module, "home_dir", return_value=Path("/home/user")):
             self.assertEqual(module.worktrees_root(), self.root)
 
-    def test_both_roots_are_allowed(self):
+    def test_default_root_is_allowed(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory).resolve()
+            root = home / "Work" / ".worktrees"
             with unittest.mock.patch.object(module, "home_dir", return_value=home):
-                for root in (home / "Work" / ".worktrees", home / ".herdr" / "worktrees"):
-                    with self.subTest(root=root):
-                        worktree = root / "repo" / "topic"
-                        worktree.mkdir(parents=True)
-                        (worktree / module.CONFIG_FILE).write_text('name = "app"\n')
-                        (worktree / "Containerfile").write_text("FROM scratch\n")
-                        with unittest.mock.patch.object(module, "run_command", return_value=0) as run:
-                            self.assertEqual(module.main(["-C", str(worktree), "build"]), 0)
-                        self.assertEqual(run.call_args.args[1].worktree, worktree)
-                        for path in (root, root / "repo", root.with_name(root.name + "-other") / "repo" / "topic"):
-                            with self.subTest(path=path), self.assertRaises(module.SandboxError):
-                                module.check_worktree(path)
+                worktree = root / "repo" / "topic"
+                worktree.mkdir(parents=True)
+                (worktree / module.CONFIG_FILE).write_text('name = "app"\n')
+                (worktree / "Containerfile").write_text("FROM scratch\n")
+                with unittest.mock.patch.object(module, "run_command", return_value=0) as run:
+                    self.assertEqual(module.main(["-C", str(worktree), "build"]), 0)
+                self.assertEqual(run.call_args.args[1].worktree, worktree)
+                for path in (root, root / "repo", root.with_name(root.name + "-other") / "repo" / "topic"):
+                    with self.subTest(path=path), self.assertRaises(module.SandboxError):
+                        module.check_worktree(path)
 
-    def test_both_roots_refuse_links_to_outside(self):
+    def test_default_root_refuses_links_to_outside(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory).resolve()
             outside = home / "outside" / "topic"
             outside.mkdir(parents=True)
             with unittest.mock.patch.object(module, "home_dir", return_value=home):
-                for root in (home / "Work" / ".worktrees", home / ".herdr" / "worktrees"):
-                    with self.subTest(root=root):
-                        root.mkdir(parents=True)
-                        (root / "repo").symlink_to(outside.parent)
-                        with self.assertRaises(module.SandboxError):
-                            module.open_worktree(root / "repo" / "topic")
+                root = home / "Work" / ".worktrees"
+                root.mkdir(parents=True)
+                (root / "repo").symlink_to(outside.parent)
+                with self.assertRaises(module.SandboxError):
+                    module.open_worktree(root / "repo" / "topic")
+
+    def test_old_root_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            worktree = home / ".herdr" / "worktrees" / "repo" / "topic"
+            worktree.mkdir(parents=True)
+            (worktree / module.CONFIG_FILE).write_text('name = "app"\n')
+            (worktree / "Containerfile").write_text("FROM scratch\n")
+            with unittest.mock.patch.object(module, "home_dir", return_value=home):
+                with contextlib.redirect_stderr(io.StringIO()) as error:
+                    code = module.main(["-C", str(worktree), "build"])
+            self.assertEqual(code, 2)
+            self.assertEqual(error.getvalue(),
+                             f"rx-sandbox: the worktree must be a folder at least two levels under {home / 'Work' / '.worktrees'}\n")
 
 
 class CommandTests(unittest.TestCase):

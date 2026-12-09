@@ -156,10 +156,10 @@ def worktrees_root():
 
 
 def check_worktree(worktree, root=None):
-    roots = (root,) if root is not None else (worktrees_root(), home_dir() / ".herdr" / "worktrees")
+    root = worktrees_root() if root is None else root
     require(SAFE_PATH.match(str(worktree)), f"worktree path has characters that container mounts cannot use: {worktree}")
-    require(any(worktree.is_relative_to(base) and len(worktree.relative_to(base).parts) >= 2 for base in roots),
-            f"the worktree must be a folder at least two levels under {' or '.join(map(str, roots))}")
+    require(worktree.is_relative_to(root) and len(worktree.relative_to(root).parts) >= 2,
+            f"the worktree must be a folder at least two levels under {root}")
 
 
 def open_worktree(path, root=None):
