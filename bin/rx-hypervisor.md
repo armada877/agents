@@ -52,7 +52,9 @@ Before the stop, record `rx get <name> | jq .foreground.pid`. After the stop,
 ## Close a finished goal
 
 Run these commands in Bash on the owner's machine after its final report.
-Keep the same shell for all steps. Stop if any command fails.
+Paste the needed blocks into ONE Bash command. Do not use separate tool calls.
+For h, include steps 1–5. For the owner, include steps 1–3 with `owner=me`.
+Stop if any command fails.
 Do not start more workers during these steps.
 
 1. Save the owner and session IDs before you remove any records.
