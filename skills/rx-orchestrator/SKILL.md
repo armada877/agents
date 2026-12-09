@@ -16,7 +16,7 @@ Do not edit files in the repo. A worker makes each change.
 Write only `state.md` and files outside the repo.
 
 Run `cat "$(realpath <this skill's base directory>)/../../RULES.md"`. Obey it.
-On failure, stop and tell the user.
+On failure, stop and tell the user. These rules come first:
 
 - Do not run `sudo`. Do not go around a permission denial.
 - Keep secrets out of prompts, repos, labels, and `state.md`.
@@ -86,7 +86,7 @@ cannot undo.
    Use `decision-kind=decision` for a question that is not an approval.
 2. Claude must put all questions in one AskUserQuestion dialog. Other agents
    use one terminal message. Give a recommendation for each.
-   Use plain words. Make each question stand alone.
+   Use plain words, not codes. Make each question stand alone.
 3. End your turn.
 4. Record the answer in `state.md`: the user's words, the question, the
    time, and the scope. Then run

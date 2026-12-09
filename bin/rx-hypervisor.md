@@ -66,7 +66,7 @@ owner=me
 Stop if any command fails. Do not start more workers during cleanup.
 These steps cover direct children only. Workers of workers need separate cleanup before these steps.
 
-1. Save the owner and session IDs. Require a session created by this owner with `--new-session`.
+1. Save the owner and session IDs and whether the owner created its session.
    Check the saved rx record because `rx get` does not show `own_session`.
 
    ```sh
@@ -77,9 +77,10 @@ These steps cover direct children only. Workers of workers need separate cleanup
    owner_session=$(jq -er '.session_id' <<< "$owner_record")
    rx_state_home=${XDG_STATE_HOME:-$HOME/.local/state}
    [[ "$rx_state_home" == /* ]] || rx_state_home=$HOME/.local/state
-   jq -e --arg owner "$owner_id" --arg session "$owner_session" \
-     '.block_id == $owner and .session_id == $session and .own_session == true' \
-     "$rx_state_home/hc/rx/agents/${owner_id#block:}.json" >/dev/null
+   owner_owns_session=$(jq -r --arg owner "$owner_id" --arg session "$owner_session" \
+     'if .block_id == $owner and .session_id == $session then .own_session == true
+      else error("Owner record changed") end' \
+     "$rx_state_home/hc/rx/agents/${owner_id#block:}.json")
    ```
 
 2. Define the stop command. Save the PID before each stop.
@@ -145,10 +146,15 @@ These steps cover direct children only. Workers of workers need separate cleanup
      '[.terminals[] | select(.block_id == $owner or .parent == $owner)] | length == 0'
    ```
 
-5. Check the saved session ID. Kill it only if it remains and holds no blocks.
-   Otherwise, print its blocks, stop, and tell the user. Check again before you mark the goal closed.
+5. If the owner did not create its session, keep the session and tell the user.
+   Otherwise, kill the saved session only if it remains and holds no blocks.
+   If blocks remain, print them, stop, and tell the user. Check again before you mark the goal closed.
 
    ```sh
+   if [[ "$owner_owns_session" != true ]]; then
+     printf 'Session %s is not owned by this owner; keep it and tell the user.\n' "$owner_session" >&2
+     exit 1
+   fi
    sessions=$(rex session ls --json)
    if jq -e --arg session "$owner_session" \
        'any(.sessions[]; .session_id == $session)' <<< "$sessions" >/dev/null; then
