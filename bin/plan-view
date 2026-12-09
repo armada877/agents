@@ -22,7 +22,7 @@ package_dir="$(realpath "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../plan-vi
 install_dir="${XDG_DATA_HOME:-$HOME/.local/share}/plan-view"
 cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/plan-view"
 socket_path="${HERDR_CORE_SOCKET:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/herdr-core/${HC_SESSION:-default}.sock}"
-colors_file="$HOME/.local/state/omarchy/current/theme/colors.toml"
+colors_file="$HOME/.config/theme-jade-horse/colors.toml"
 
 file_id="$(printf '%s' "$source_file" | sha256sum | cut -c1-12)"
 output_file="$cache_dir/$file_id.html"
