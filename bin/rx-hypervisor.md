@@ -51,22 +51,35 @@ Before the stop, record `rx get <name> | jq .foreground.pid`. After the stop,
 
 ## Close a finished goal
 
-Run these commands in Bash on the owner's machine after its final report.
-Paste the needed blocks into ONE Bash command. Do not use separate tool calls.
-For h, include steps 1–5. For the owner, include steps 1–3 with `owner=me`.
-Stop if any command fails.
-Do not start more workers during these steps.
+Use Bash on the owner's machine. Paste the needed blocks into one command, not separate tool calls.
+After the final report, h puts this line before steps 1–5. Replace the name first.
 
-1. Save the owner and session IDs before you remove any records.
-   Set `owner` to the finished owner's name.
-   An owner uses `owner=me` and runs only steps 1 through 3 before its final report.
+```sh
+owner='o-<topic>'
+```
+
+Before the final report, the owner puts this line before steps 1–3.
+
+```sh
+owner=me
+```
+Stop if any command fails. Do not start more workers during cleanup.
+These steps cover direct children only. Workers of workers need separate cleanup before these steps.
+
+1. Save the owner and session IDs. Require a session created by this owner with `--new-session`.
+   Check the saved rx record because `rx get` does not show `own_session`.
 
    ```sh
    set -euo pipefail
-   owner='o-<topic>'
+   : "${owner:?Set owner before step 1}"
    owner_record=$(rx get "$owner")
    owner_id=$(jq -er '.block_id' <<< "$owner_record")
    owner_session=$(jq -er '.session_id' <<< "$owner_record")
+   rx_state_home=${XDG_STATE_HOME:-$HOME/.local/state}
+   [[ "$rx_state_home" == /* ]] || rx_state_home=$HOME/.local/state
+   jq -e --arg owner "$owner_id" --arg session "$owner_session" \
+     '.block_id == $owner and .session_id == $session and .own_session == true' \
+     "$rx_state_home/hc/rx/agents/${owner_id#block:}.json" >/dev/null
    ```
 
 2. Define the stop command. Save the PID before each stop.
@@ -87,12 +100,12 @@ Do not start more workers during these steps.
      rx kill "$target" || return 1
      if [[ -n "$pid" ]]; then
        for attempt in {1..5}; do
-         if ! ps -p "$pid" -o pid=; then
+         if ! ps -p "$pid" -o pid= >/dev/null; then
            break
          fi
          sleep 1
        done
-       if ps -p "$pid" -o pid=; then
+       if ps -p "$pid" -o pid= >/dev/null; then
          printf 'PID %s remains; stop and tell the user.\n' "$pid" >&2
          return 1
        fi
@@ -117,22 +130,34 @@ Do not start more workers during these steps.
      '[.terminals[] | select(.parent == $parent)] | length == 0'
    ```
 
-4. Stop and remove the owner. Only the hypervisor runs this step and step 5.
+### h only
+
+4. Refuse to stop yourself. Then stop and remove the owner.
 
    ```sh
+   caller_id=$(rx get me | jq -er '.block_id')
+   if [[ "$owner_id" == "$caller_id" ]]; then
+     printf 'Cannot stop yourself; stop and tell the user.\n' >&2
+     exit 1
+   fi
    stop_and_remove "$owner_id"
    rx ls --all | jq -e --arg owner "$owner_id" \
      '[.terminals[] | select(.block_id == $owner or .parent == $owner)] | length == 0'
    ```
 
-5. Check the saved session ID. Kill only that session if it remains.
-   Check again before you mark the goal closed.
+5. Check the saved session ID. Kill it only if it remains and holds no blocks.
+   Otherwise, print its blocks, stop, and tell the user. Check again before you mark the goal closed.
 
    ```sh
    sessions=$(rex session ls --json)
    if jq -e --arg session "$owner_session" \
        'any(.sessions[]; .session_id == $session)' <<< "$sessions" >/dev/null; then
-     rex session inspect "$owner_session" --json
+     blocks=$(rex block ls -s "$owner_session" --json)
+     if ! jq -e '.blocks | type == "array" and length == 0' <<< "$blocks" >/dev/null; then
+       printf '%s\n' "$blocks"
+       printf 'Session still holds blocks; stop and tell the user.\n' >&2
+       exit 1
+     fi
      rex session kill "$owner_session"
    fi
    rex session ls --json | jq -e --arg session "$owner_session" \

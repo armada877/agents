@@ -16,7 +16,7 @@ Do not edit files in the repo. A worker makes each change.
 Write only `state.md` and files outside the repo.
 
 Run `cat "$(realpath <this skill's base directory>)/../../RULES.md"`. Obey it.
-On failure, stop and tell the user. These rules come first:
+On failure, stop and tell the user.
 
 - Do not run `sudo`. Do not go around a permission denial.
 - Keep secrets out of prompts, repos, labels, and `state.md`.
@@ -31,8 +31,7 @@ On failure, stop and tell the user. These rules come first:
 3. Read `AGENTS.md` in your worktree.
 4. Make or read `state.md` (see below). Run
    `rx label me state=<absolute path of state.md>`.
-5. If `state.md` exists, compare it with `rx ls` and
-   `git worktree list`. Tell the user each difference.
+5. Compare existing `state.md` with `rx ls` and `git worktree list`. Report each difference.
 
 ## state.md
 
@@ -87,7 +86,7 @@ cannot undo.
    Use `decision-kind=decision` for a question that is not an approval.
 2. Claude must put all questions in one AskUserQuestion dialog. Other agents
    use one terminal message. Give a recommendation for each.
-   Use plain words, not codes. Make each question stand alone.
+   Use plain words. Make each question stand alone.
 3. End your turn.
 4. Record the answer in `state.md`: the user's words, the question, the
    time, and the scope. Then run
@@ -97,7 +96,7 @@ cannot undo.
 
 Start `rx-worker` role `build` before Intake for each goal.
 The build worker uses the goal worktree and branch. Review diffs.
-Use other workers for review, parallel work, security, or services.
+Use workers for review, parallel work, security, or services.
 Allow one writer per worktree. Make worktrees for parallel edits:
 
 ```sh
@@ -115,7 +114,7 @@ rx run --name w-<slug> --cwd <worktree> --label role=worker --label rank=4 \
   `codex -m <model> --add-dir <report folder>`. pi: `pi --skill <skill dir>`.
 - Optional `~/.config/herdr/roles.toml` can set the worker's `kind` and `model`.
   The user's direct words override it.
-- The first prompt names the skill, worker, role, owner, worktree, task,
+- The first prompt lists skill, worker, role, owner, worktree, task,
   `state.md`, and report path
   `${XDG_STATE_HOME:-$HOME/.local/state}/hc/<repo>/<goal>/<worker>/report.md`.
 - Run `rx wait w-<slug> --timeout 30`. If it reports `blocked`, run
@@ -155,10 +154,11 @@ Before planning host changes, read the system store named in
 
 Finish when the user uses the result.
 
-1. Before your final report, follow [Close a finished goal](../../bin/rx-hypervisor.md#close-a-finished-goal), steps 1–3, with `owner=me`.
-   List `rx ls --all` records whose `parent` is your block ID, not remembered workers.
-   Stop and remove every match. Check Codex PIDs. Check that no children remain.
-   On failure, stop and tell the user.
+1. Before your final report, use [Close a finished goal](../../bin/rx-hypervisor.md#close-a-finished-goal).
+   Paste steps 1–3 into one Bash command.
+   Put `owner=me` on its first line.
+   Stop and remove all direct children from `rx ls --all`, with Codex PID checks.
+   Check that none remain. On failure, stop and tell the user.
 2. Remove your worktrees.
 3. Write final `state.md`.
 4. Send the hypervisor one line:
@@ -166,7 +166,7 @@ Finish when the user uses the result.
    Use `rx ls --label role=hypervisor`.
 5. End your turn.
 
-Explain any request to drop the goal. Get user approval first.
+Get approval before dropping the goal. Explain why.
 
 Send new features and pivots to the hypervisor as new goals. Quote the user.
 
