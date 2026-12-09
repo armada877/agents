@@ -6,6 +6,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ state = rx.rx_state
 PARENT = "block:00000000-0000-0000-0000-00000000000a"
 CHILD = "block:00000000-0000-0000-0000-00000000000b"
 OTHER = "block:00000000-0000-0000-0000-00000000000c"
+REPLACEMENT = "block:00000000-0000-0000-0000-00000000000d"
 
 
 def seen(state_name=None, exists=True, last_exit=None, app="probe", pid=None):
@@ -50,6 +52,26 @@ class Base(unittest.TestCase):
     def save(self, *records):
         for item in records:
             state.write_record(item)
+
+
+class SandboxTests(unittest.TestCase):
+    def test_host_options_before_sandbox_are_refused(self):
+        for prefix in (["--host", "remote"], ["--host=remote"], ["-S", "remote"]):
+            for tail in (["--help"], ["build"], ["-C", "folder", "test"]):
+                with self.subTest(prefix=prefix, tail=tail), patch.object(rx.os, "execv") as execute:
+                    with patch("sys.stderr", new_callable=StringIO) as output:
+                        with self.assertRaises(SystemExit) as caught:
+                            rx.main([*prefix, "sandbox", *tail])
+                    self.assertEqual(caught.exception.code, 2)
+                    self.assertIn("sandbox runs locally; use rx sandbox ARGS without --host or -S", output.getvalue())
+                    execute.assert_not_called()
+
+    def test_forward_all_arguments(self):
+        binary = str(Path(rx.__file__).resolve().parent / "rx-sandbox")
+        for args in ([], ["--help"], ["-C", "folder with spaces", "exec", "--", "echo", "hello"]):
+            with self.subTest(args=args), patch.object(rx.os, "execv") as execute:
+                rx.main(["sandbox", *args])
+                execute.assert_called_once_with(binary, [binary, *args])
 
 
 class InputTests(unittest.TestCase):
@@ -152,6 +174,33 @@ class SendTests(Base):
             rx.send_when_ready(self.child, "task", True, 60, 1)
         deliver.assert_called_once()
 
+    def test_wait_blocked_delivers_when_the_agent_turns_idle(self):
+        states = iter([seen("blocked"), seen("blocked"), seen("idle"), seen("idle"), seen("idle")])
+        with (patch.object(rx, "observe", side_effect=lambda _: next(states)),
+              patch.object(rx, "capture", return_value="❯ "),
+              patch.object(rx, "deliver") as deliver):
+            rx.send_when_ready(self.child, "task", False, 60, 1, wait_blocked=True)
+        deliver.assert_called_once_with(self.child, "task")
+
+    def test_wait_blocked_does_not_paste_into_a_draft(self):
+        states = iter([seen("blocked")] + [seen("idle")] * 6)
+        screens = iter(["❯ draft", "❯ draft", "❯ ", "❯ "])
+        with (patch.object(rx, "observe", side_effect=lambda _: next(states)),
+              patch.object(rx, "capture", side_effect=lambda _: next(screens)),
+              patch.object(rx, "deliver") as deliver):
+            rx.send_when_ready(self.child, "task", False, 60, 1, wait_blocked=True)
+        deliver.assert_called_once()
+
+    def test_wait_blocked_times_out_while_blocked(self):
+        clock = iter(range(0, 100, 5))
+        with (patch.object(rx, "observe", return_value=seen("blocked")), patch.object(rx, "capture", return_value=""),
+              patch.object(rx.time, "monotonic", side_effect=lambda: next(clock)),
+              patch.object(rx, "deliver") as deliver):
+            with self.assertRaises(rx.RxError) as caught:
+                rx.send_when_ready(self.child, "task", False, 10, 1, wait_blocked=True)
+        self.assertEqual(caught.exception.kind, "timeout")
+        deliver.assert_not_called()
+
     def test_timeout(self):
         clock = iter(range(0, 100, 5))
         with (patch.object(rx, "observe", return_value=seen("working")),
@@ -172,6 +221,141 @@ class SendTests(Base):
             with self.assertRaises(rx.RxError) as caught:
                 rx.send_when_ready(self.child, "x", False, 60, 1)
         self.assertEqual(caught.exception.kind, "finished")
+
+
+class DetachTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.save(record(PARENT, "o-a"), record(CHILD, "w-a", parent=PARENT))
+
+    def args(self, **extra):
+        values = dict(target="o-a", text="REPORT: x", raw=False, force=False, detach=True, wait_blocked=False,
+                      timeout=600, interval=2)
+        values.update(extra)
+        return SimpleNamespace(**values)
+
+    def run_detached(self, args, observation):
+        output = StringIO()
+        with (patch.object(rx, "observe", return_value=observation),
+              patch.object(rx.subprocess, "Popen", return_value=SimpleNamespace(pid=4242)) as popen,
+              patch.object(rx, "send_when_ready") as send,
+              patch.object(sys, "stdout", output)):
+            code = rx.command_send(args)
+        return code, json.loads(output.getvalue()), popen, send
+
+    def test_queues_and_returns_at_once(self):
+        code, printed, popen, send = self.run_detached(self.args(), seen("working"))
+        self.assertEqual(code, 0)
+        self.assertEqual(printed, {"queued": True, "target": "o-a", "pid": 4242})
+        send.assert_not_called()
+        command = popen.call_args.args[0]
+        self.assertEqual(command[2:7], ["send", PARENT, "REPORT: x", "--log-target", "o-a"])
+        self.assertNotIn("--detach", command)
+        options = popen.call_args.kwargs
+        self.assertTrue(options["start_new_session"])
+        for stream in ("stdin", "stdout", "stderr"):
+            self.assertEqual(options[stream], rx.subprocess.DEVNULL)
+
+    def test_passes_flags_to_the_child(self):
+        _, _, popen, _ = self.run_detached(self.args(raw=True, force=True, timeout=30), seen("idle"))
+        command = popen.call_args.args[0]
+        self.assertIn("--raw", command)
+        self.assertIn("--force", command)
+        self.assertEqual(command[command.index("--timeout") + 1], "30")
+
+    def test_blocked_target_is_queued_with_wait_blocked(self):
+        code, printed, popen, _ = self.run_detached(self.args(), seen("blocked"))
+        self.assertEqual(code, 0)
+        self.assertTrue(printed["queued"])
+        self.assertIn("--wait-blocked", popen.call_args.args[0])
+
+    def test_default_timeout_is_3600(self):
+        _, _, popen, _ = self.run_detached(self.args(timeout=None), seen("idle"))
+        command = popen.call_args.args[0]
+        self.assertEqual(command[command.index("--timeout") + 1], "3600")
+        self.assertEqual(rx.DETACH_SEND_TIMEOUT, 3600)
+
+    def test_plain_send_default_timeout_is_600(self):
+        self.assertEqual(rx.send_timeout(self.args(detach=False, timeout=None)), 600)
+
+    def test_force_detaches_to_a_blocked_target(self):
+        code, printed, popen, _ = self.run_detached(self.args(force=True), seen("blocked"))
+        self.assertTrue(printed["queued"])
+        popen.assert_called_once()
+
+    def test_child_targets_the_checked_block_after_a_same_name_restart(self):
+        _, _, popen, _ = self.run_detached(self.args(), seen("idle"))
+        command = popen.call_args.args[0]
+        self.save(record(REPLACEMENT, "o-a", created_at="2001-01-01T00:00:00+00:00"))
+        child_args = rx.parser().parse_args(command[2:])
+        self.assertEqual(child_args.target, PARENT)
+        self.assertEqual(rx.resolve(child_args.target)["block_id"], PARENT)
+        self.assertEqual(rx.resolve("o-a")["block_id"], REPLACEMENT)
+
+    def test_child_fails_and_logs_the_name_when_the_block_is_gone(self):
+        _, _, popen, _ = self.run_detached(self.args(), seen("idle"))
+        child_args = rx.parser().parse_args(popen.call_args.args[0][2:])
+        log = state.state_home() / "rx" / rx.SEND_FAILURE_LOG
+        with patch.object(rx, "observe", return_value=seen(exists=False)), patch.object(rx, "deliver") as deliver:
+            with self.assertRaises(rx.RxError):
+                rx.command_send(child_args)
+        deliver.assert_not_called()
+        self.assertEqual(json.loads(log.read_text())["target"], "o-a")
+
+    def test_gone_target_fails_before_detach(self):
+        with patch.object(rx, "observe", return_value=seen(exists=False)), patch.object(rx.subprocess, "Popen") as popen:
+            with self.assertRaises(rx.RxError) as caught:
+                rx.command_send(self.args())
+        self.assertEqual(caught.exception.kind, "finished")
+        popen.assert_not_called()
+
+
+class BackgroundFailureTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.save(record(PARENT, "o-a"), record(CHILD, "w-a", parent=PARENT))
+        self.log = state.state_home() / "rx" / rx.SEND_FAILURE_LOG
+
+    def args(self, **extra):
+        values = dict(target="o-a", text="REPORT: x", raw=False, force=False, detach=False, wait_blocked=True,
+                      timeout=10, interval=1)
+        values.update(extra)
+        return SimpleNamespace(**values)
+
+    def test_blocked_through_timeout_logs_one_json_line(self):
+        clock = iter(range(0, 100, 5))
+        with (patch.object(rx, "observe", return_value=seen("blocked")), patch.object(rx, "capture", return_value=""),
+              patch.object(rx.time, "monotonic", side_effect=lambda: next(clock)),
+              patch.object(rx, "deliver") as deliver):
+            with self.assertRaises(rx.RxError):
+                rx.command_send(self.args())
+        deliver.assert_not_called()
+        lines = self.log.read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        entry = json.loads(lines[0])
+        self.assertEqual(sorted(entry), ["kind", "message", "target", "time"])
+        self.assertEqual((entry["kind"], entry["target"]), ("timeout", "o-a"))
+
+    def test_gone_target_logs_a_failure(self):
+        with patch.object(rx, "observe", return_value=seen(exists=False)):
+            with self.assertRaises(rx.RxError):
+                rx.command_send(self.args())
+        self.assertEqual(json.loads(self.log.read_text())["kind"], "finished")
+
+    def test_delivery_logs_nothing(self):
+        with (patch.object(rx, "observe", return_value=seen("idle")), patch.object(rx, "capture", return_value="❯ "),
+              patch.object(rx, "deliver")):
+            self.assertEqual(rx.command_send(self.args()), 0)
+        self.assertFalse(self.log.exists())
+
+    def test_plain_send_still_refuses_blocked_and_logs_nothing(self):
+        with patch.object(rx, "observe", return_value=seen("blocked")), patch.object(rx, "capture", return_value=""), \
+                patch.object(rx, "deliver") as deliver:
+            with self.assertRaises(rx.RxError) as caught:
+                rx.command_send(self.args(wait_blocked=False))
+        self.assertEqual(caught.exception.kind, "blocked")
+        deliver.assert_not_called()
+        self.assertFalse(self.log.exists())
 
 
 class RunTests(Base):
@@ -379,6 +563,326 @@ class CommandTests(Base):
             code = rx.main(["get", "w-none"])
         self.assertEqual(code, 3)
         self.assertEqual(json.loads(err.getvalue())["error"]["kind"], "not_found")
+
+
+PEER_SESSIONS = {"sessions": [{"session_id": "session:p1", "label": "h"}, {"session_id": "session:p2", "label": "o-x"}]}
+PEER_BLOCKS = {"session:p1": [{"block_id": "block:p-shell", "label": "shell"}],
+               "session:p2": [{"block_id": "block:p-o", "label": "o-x"}, {"block_id": "block:p-w", "label": "w-x"}]}
+
+
+class FakeRex:
+    def __init__(self, up=True, sessions=PEER_SESSIONS, blocks=PEER_BLOCKS, apps=None):
+        self.up, self.sessions, self.blocks, self.apps, self.calls = up, sessions, blocks, apps or {}, []
+
+    def __call__(self, command, **kwargs):
+        self.calls.append((list(command), kwargs.get("env")))
+        args = command[3:] if command[1:2] == ["-S"] else command[1:]
+        if not self.up:
+            return subprocess.CompletedProcess(command, 1, "", "Error: no Rex server is running")
+        if args[:1] == ["whoami"]:
+            return subprocess.CompletedProcess(command, 0, "you: uid 1", "")
+        if args[:2] == ["ls", "--json"]:
+            return subprocess.CompletedProcess(command, 0, json.dumps(self.sessions), "")
+        if args[:2] == ["block", "ls"]:
+            return subprocess.CompletedProcess(command, 0, json.dumps({"blocks": self.blocks[args[3]]}), "")
+        if args[:2] == ["block", "call"] and args[-1] == "process":
+            return subprocess.CompletedProcess(command, 0, json.dumps({"foreground": None, "last_exit": None}), "")
+        if args[:2] == ["block", "call"]:
+            root = {"state": "idle"}
+            if args[5] in self.apps:
+                root["app"] = self.apps[args[5]]
+            return subprocess.CompletedProcess(command, 0, json.dumps({"records": [root]}), "")
+        if args[:2] == ["block", "capture"]:
+            return subprocess.CompletedProcess(command, 0, "peer screen\n❯ ", "")
+        return subprocess.CompletedProcess(command, 0, "{}", "")
+
+    def hosted(self):
+        return [command for command, _ in self.calls if command[1:2] == ["-S"]]
+
+
+class PeerTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, rx, "HOST", None)
+        self.save(record(PARENT, "o-a"), record(CHILD, "w-a", parent=PARENT, fresh=True))
+        self.before = self.registry()
+        rex_server = patch.dict(os.environ, {"REX_SERVER": "peer"})
+        rex_server.start()
+        self.addCleanup(rex_server.stop)
+
+    def registry(self):
+        return {path.name: path.read_text() for path in sorted(state.agents_dir().glob("*"))}
+
+    def run_rx(self, *argv, fake=None):
+        fake = fake or FakeRex()
+        out, err = StringIO(), StringIO()
+        with (patch.object(rx.subprocess, "run", side_effect=fake), patch.object(sys, "stdout", out),
+              patch.object(sys, "stderr", err)):
+            code = rx.main(list(argv))
+        return code, out.getvalue(), err.getvalue(), fake
+
+    def test_host_passes_dash_s_and_drops_rex_server(self):
+        _, _, _, fake = self.run_rx("--host", "peer", "ls")
+        self.assertTrue(fake.calls)
+        for command, environment in fake.calls:
+            self.assertEqual(command[:3], ["rex", "-S", "peer"])
+            self.assertNotIn("REX_SERVER", environment)
+
+    def test_no_host_drops_rex_server_and_passes_no_dash_s(self):
+        with patch.object(rx.subprocess, "run", side_effect=(fake := FakeRex())):
+            rx.rex("ls", "--json")
+        command, environment = fake.calls[0]
+        self.assertEqual(command, ["rex", "ls", "--json"])
+        self.assertNotIn("REX_SERVER", environment)
+
+    def test_plain_ls_with_rex_server_exported_passes_no_dash_s(self):
+        fake = FakeRex(sessions={"sessions": [{"session_id": "session:s"}]}, blocks={"session:s": []})
+        code, _, _, fake = self.run_rx("ls", fake=fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.hosted(), [])
+        self.assertTrue(all("REX_SERVER" not in environment for _, environment in fake.calls))
+
+    def test_host_ls_lists_rex_labels_and_leaves_registry(self):
+        code, out, _, _ = self.run_rx("--host", "peer", "ls")
+        self.assertEqual(code, 0)
+        terminals = json.loads(out)["terminals"]
+        self.assertEqual([item["name"] for item in terminals], ["shell", "o-x", "w-x"])
+        self.assertEqual({item["host"] for item in terminals}, {"peer"})
+        self.assertEqual(terminals[0]["session_label"], "h")
+        self.assertEqual(self.registry(), self.before)
+        self.assertEqual(state.read_record(CHILD)["state"], "live")
+
+    def test_host_ls_refuses_registry_filters(self):
+        code, _, err, _ = self.run_rx("--host", "peer", "ls", "--label", "role=worker")
+        self.assertEqual((code, json.loads(err)["error"]["kind"]), (2, "usage"))
+
+    def test_host_name_resolves_by_block_label_then_session_label(self):
+        with patch.object(rx.subprocess, "run", side_effect=FakeRex()):
+            rx.HOST = "peer"
+            self.assertEqual(rx.resolve("w-x")["block_id"], "block:p-w")
+            self.assertEqual(rx.resolve("h")["block_id"], "block:p-shell")
+            self.assertEqual(rx.resolve("block:p-o")["session_id"], "session:p2")
+
+    def test_host_name_errors(self):
+        with patch.object(rx.subprocess, "run", side_effect=FakeRex()):
+            rx.HOST = "peer"
+            for target, kind in (("w-none", "not_found"), ("block:none", "not_found"), ("me", "usage"), (None, "usage"),
+                                 ("o-a", "not_found")):
+                with self.subTest(target=target), self.assertRaises(rx.RxError) as caught:
+                    rx.resolve(target)
+                self.assertEqual(caught.exception.kind, kind)
+
+    def test_host_name_that_matches_two_blocks_is_ambiguous(self):
+        blocks = {"session:p1": [{"block_id": "block:a", "label": "dup"}, {"block_id": "block:b", "label": "dup"}]}
+        with patch.object(rx.subprocess, "run", side_effect=FakeRex(sessions={"sessions": [
+                {"session_id": "session:p1"}]}, blocks=blocks)):
+            rx.HOST = "peer"
+            with self.assertRaises(rx.RxError) as caught:
+                rx.resolve("dup")
+        self.assertEqual(caught.exception.kind, "usage")
+
+    def session_with_two_blocks(self, apps):
+        sessions = {"sessions": [{"session_id": "session:p1", "label": "h"}]}
+        blocks = {"session:p1": [{"block_id": "block:agent", "label": "shell"}, {"block_id": "block:plain", "label": "shell"}]}
+        return FakeRex(sessions=sessions, blocks=blocks, apps=apps)
+
+    def test_host_session_label_with_two_blocks_picks_the_agent_block(self):
+        with patch.object(rx.subprocess, "run", side_effect=self.session_with_two_blocks({"block:agent": "claude-code"})):
+            rx.HOST = "peer"
+            self.assertEqual(rx.resolve("h")["block_id"], "block:agent")
+
+    def test_host_detached_child_command_resolves_a_block_id(self):
+        with patch.object(rx.subprocess, "run", side_effect=self.session_with_two_blocks({"block:agent": "claude-code"})):
+            rx.HOST = "peer"
+            record = rx.resolve("h")
+            args = SimpleNamespace(target="h", text="x", raw=False, force=False, timeout=60, interval=2, detach=True)
+            command = rx.detached_send_command(args, record)
+            self.assertEqual(command[command.index("send") + 1], "block:agent")
+            self.assertEqual(rx.resolve("block:agent")["block_id"], "block:agent")
+
+    def test_host_session_label_with_no_agent_block_is_a_usage_error(self):
+        with patch.object(rx.subprocess, "run", side_effect=self.session_with_two_blocks({})):
+            rx.HOST = "peer"
+            with self.assertRaises(rx.RxError) as caught:
+                rx.resolve("h")
+        self.assertEqual(caught.exception.kind, "usage")
+
+    def test_host_session_label_with_two_agent_blocks_is_a_usage_error(self):
+        apps = {"block:agent": "claude-code", "block:plain": "codex"}
+        with patch.object(rx.subprocess, "run", side_effect=self.session_with_two_blocks(apps)):
+            rx.HOST = "peer"
+            with self.assertRaises(rx.RxError) as caught:
+                rx.resolve("h")
+        self.assertEqual(caught.exception.kind, "usage")
+
+    def test_host_send_to_a_session_label_reaches_the_agent_block(self):
+        fake = self.session_with_two_blocks({"block:agent": "claude-code"})
+        code, _, _, fake = self.run_rx("--host", "peer", "send", "h", "hello", fake=fake)
+        self.assertEqual(code, 0)
+        pasted = [command for command, _ in fake.calls if command[3:5] == ["api", "call"]]
+        self.assertEqual(len(pasted), 1)
+        self.assertIn("block:agent", pasted[0][-1])
+        self.assertEqual(self.registry(), self.before)
+
+    def test_host_read_prints_peer_screen_and_leaves_registry(self):
+        code, out, _, _ = self.run_rx("--host", "peer", "read", "o-x", "--lines", "1")
+        self.assertEqual((code, out), (0, "❯ \n"))
+        self.assertEqual(self.registry(), self.before)
+
+    def test_host_get_and_wait_leave_registry(self):
+        code, out, _, _ = self.run_rx("--host", "peer", "get", "o-x")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["host"], "peer")
+        code, out, _, _ = self.run_rx("--host", "peer", "wait", "o-x", "--timeout", "5")
+        self.assertEqual((code, json.loads(out)["reason"]), (0, "status"))
+        self.assertEqual(self.registry(), self.before)
+
+    def test_host_wait_refuses_children(self):
+        code, _, err, _ = self.run_rx("--host", "peer", "wait", "--children", "all")
+        self.assertEqual((code, json.loads(err)["error"]["kind"]), (2, "usage"))
+
+    def test_read_says_peer_down_not_gone(self):
+        code, _, err, _ = self.run_rx("--host", "peer", "read", "o-x", fake=FakeRex(up=False))
+        error = json.loads(err)["error"]
+        self.assertEqual((code, error["kind"]), (13, "peer_down"))
+        self.assertIn("cannot reach peer", error["message"])
+        self.assertNotIn("gone", error["message"])
+        self.assertEqual(self.registry(), self.before)
+
+    def test_peer_down_in_ls_does_not_finish_records(self):
+        code, _, _, _ = self.run_rx("--host", "peer", "ls", fake=FakeRex(up=False))
+        self.assertEqual(code, 13)
+        self.assertEqual(self.registry(), self.before)
+
+    def test_read_of_a_dead_block_on_a_live_peer_is_not_peer_down(self):
+        fake = FakeRex()
+        original = fake.__call__
+
+        def failing(command, **kwargs):
+            if "capture" in command:
+                fake.calls.append((list(command), kwargs.get("env")))
+                return subprocess.CompletedProcess(command, 1, "", "no such block")
+            return original(command, **kwargs)
+
+        code, _, err, _ = self.run_rx("--host", "peer", "read", "o-x", fake=failing)
+        self.assertEqual((code, json.loads(err)["error"]["kind"]), (3, "not_found"))
+
+    def test_host_refuses_every_other_command(self):
+        for argv in (["run", "--name", "w-z", "--", "claude"], ["kill", "w-a"], ["rm", "w-a"],
+                     ["label", "w-a", "k=v"], ["keys", "w-a", "enter"], ["decisions"], ["watch"],
+                     ["claude-session", "w-a"]):
+            with self.subTest(argv=argv):
+                code, _, err, fake = self.run_rx("--host", "peer", *argv)
+                self.assertEqual((code, json.loads(err)["error"]["kind"]), (2, "usage"))
+                self.assertEqual(fake.calls, [])
+        self.assertEqual(self.registry(), self.before)
+
+    def test_host_rejects_an_empty_label(self):
+        code, _, err, _ = self.run_rx("--host", " ", "ls")
+        self.assertEqual((code, json.loads(err)["error"]["kind"]), (2, "usage"))
+
+    def test_host_rejects_a_label_with_a_leading_dash_or_bad_characters(self):
+        for label in ("-S", "--help", "a b", 'x"y', "-"):
+            with self.subTest(label=label):
+                code, _, err, fake = self.run_rx(f"--host={label}", "ls")
+                self.assertEqual((code, json.loads(err)["error"]["kind"]), (2, "usage"))
+                self.assertEqual(fake.calls, [])
+
+    def test_host_accepts_a_label_with_dots_colons_and_dashes(self):
+        code, _, _, fake = self.run_rx("--host", "peer-1.lan:2", "ls")
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.hosted()[0][:3], ["rex", "-S", "peer-1.lan:2"])
+
+    def test_send_tags_sender_and_machine(self):
+        with patch.dict(os.environ, {"RX_NAME": "h-home", "RX_MACHINE": "home-box"}):
+            rx.HOST = "peer"
+            text = rx.tagged(record("block:p-o", "o-x"), "hi", raw=False)
+            raw = rx.tagged(record("block:p-o", "o-x"), "hi", raw=True)
+        self.assertEqual(text, '<rx from="h-home@home-box" reach="rx --host home-box send h-home">hi</rx>')
+        self.assertEqual(raw, "hi")
+
+    def test_machine_defaults_to_short_hostname(self):
+        with (patch.dict(os.environ, {"RX_MACHINE": ""}), patch.object(rx.socket, "gethostname", return_value="box.example.net")):
+            self.assertEqual(rx.machine_name(), "box")
+
+    def test_host_send_delivers_to_peer_and_leaves_registry(self):
+        fake = FakeRex()
+        with patch.dict(os.environ, {"RX_NAME": "h-home", "RX_MACHINE": "home-box"}):
+            code, _, _, fake = self.run_rx("--host", "peer", "send", "o-x", "hello", fake=fake)
+        self.assertEqual(code, 0)
+        pasted = [command for command, _ in fake.calls if command[3:5] == ["api", "call"]]
+        self.assertEqual(len(pasted), 1)
+        self.assertIn("session:p2", pasted[0])
+        self.assertIn('from=\\"h-home@home-box\\"', pasted[0][-1])
+        pressed = [command for command, _ in fake.calls if command[3:6] == ["block", "send-key", "-s"]]
+        self.assertEqual(len(pressed), 1)
+        self.assertEqual(pressed[0][:3], ["rex", "-S", "peer"])
+        self.assertEqual(pressed[0][-1], "enter")
+        self.assertEqual(self.registry(), self.before)
+
+    def test_host_send_refuses_force_and_raw(self):
+        for flag in ("--force", "--raw"):
+            with self.subTest(flag=flag):
+                code, _, err, fake = self.run_rx("--host", "peer", "send", "o-x", "hello", flag)
+                self.assertEqual((code, json.loads(err)["error"]["kind"]), (2, "usage"))
+                self.assertEqual(fake.calls, [])
+        self.assertEqual(self.registry(), self.before)
+
+    def test_host_send_refuses_a_bad_sender_or_machine(self):
+        cases = (("a b", "home-box"), ('x"y', "home-box"), ("h; rm -rf x", "home-box"), ("", "home-box"),
+                 ("h", 'box" reach="evil'), ("h", "box one"), ("h", "bo\nx"),
+                 ("--force", "home-box"), ("-h", "home-box"), ("h", "-S"), ("h", "--help"))
+        for name, machine in cases:
+            with self.subTest(name=name, machine=machine):
+                with patch.dict(os.environ, {"RX_NAME": name, "RX_MACHINE": machine, "REX_BLOCK": "block:a b"}):
+                    code, _, err, fake = self.run_rx("--host", "peer", "send", "o-x", "hello")
+                self.assertEqual((code, json.loads(err)["error"]["kind"]), (2, "usage"))
+                self.assertEqual(fake.calls, [])
+
+    def test_host_send_accepts_dots_colons_and_dashes(self):
+        with patch.dict(os.environ, {"RX_NAME": "h.1:a-b_c", "RX_MACHINE": "home-box.lan"}):
+            code, _, _, fake = self.run_rx("--host", "peer", "send", "o-x", "hello")
+        self.assertEqual(code, 0)
+        self.assertTrue(fake.calls)
+
+    def test_host_send_without_a_name_uses_the_block_id(self):
+        environment = {key: value for key, value in os.environ.items() if key != "RX_NAME"}
+        environment["RX_MACHINE"] = "home-box"
+        with patch.dict(os.environ, environment, clear=True):
+            rx.HOST = "peer"
+            text = rx.tagged(record("block:p-o", "o-x"), "hi", raw=False)
+        self.assertEqual(text, f'<rx from="{PARENT}@home-box" reach="rx --host home-box send {PARENT}">hi</rx>')
+
+    def test_timeout_from_rex_on_a_down_peer_is_peer_down(self):
+        def timing_out(command, **kwargs):
+            raise subprocess.TimeoutExpired(command, 1)
+
+        code, _, err, _ = self.run_rx("--host", "peer", "read", "o-x", fake=timing_out)
+        self.assertEqual((code, json.loads(err)["error"]["kind"]), (13, "peer_down"))
+        self.assertEqual(self.registry(), self.before)
+
+    def test_host_get_of_a_block_missing_on_the_peer_leaves_registry(self):
+        code, _, err, _ = self.run_rx("--host", "peer", "get", "w-gone")
+        self.assertEqual((code, json.loads(err)["error"]["kind"]), (3, "not_found"))
+        self.assertEqual(self.registry(), self.before)
+        self.assertEqual(state.read_record(CHILD)["state"], "live")
+
+    def test_host_never_starts_the_watcher(self):
+        rx.HOST = "peer"
+        with patch.dict(os.environ, {"RX_NO_WATCH": "0"}), patch.object(rx.subprocess, "Popen") as popen:
+            rx.ensure_watcher()
+        popen.assert_not_called()
+
+    def test_watcher_environment_drops_rex_server(self):
+        with patch.dict(os.environ, {"RX_NO_WATCH": "0"}), patch.object(rx.subprocess, "Popen") as popen:
+            rx.ensure_watcher()
+        popen.call_args.kwargs["stdout"].close()
+        self.assertNotIn("REX_SERVER", popen.call_args.kwargs["env"])
+
+    def test_finish_does_nothing_in_host_mode(self):
+        rx.HOST = "peer"
+        rx.finish(state.read_record(CHILD))
+        self.assertEqual(state.read_record(CHILD)["state"], "live")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ PAGE = """<!doctype html>
 <html>
 <head><meta charset="utf-8"><title>Sandbox hello</title></head>
 <body>
-<h1>Hello from hc-sandbox</h1>
+<h1>Hello from rx-sandbox</h1>
 <p id="status">loading</p>
 <script>
 fetch("/api/count").then(r => r.json()).then(d => {

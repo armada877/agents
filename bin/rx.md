@@ -4,6 +4,10 @@
 of `hc` that the agent skills use. It calls the `rex` CLI. It needs Rex
 0.1.0-preview.25 or later. `[test: rex whoami, preview.25]`
 
+For the `rex` CLI itself, use the `/rex` skill. Install it with
+`rex skill setup`. If it is missing, run `rex whoami --json` and `rex --help`.
+This file covers only `rx`.
+
 ## Concepts
 
 - A terminal is one Rex block. `$REX_BLOCK` is your address.
@@ -33,18 +37,64 @@ rx wait --children any|all [--timeout S]
 rx label <t> decision="<one line>" decision-kind=approval
 rx kill <t>; rx rm <t>
 rx decisions
+rx sandbox ARGS...
 rx claude-session <t> [--id]
+rx --host <host> ls|get|read|send|wait ...
 ```
 
 `<t>` is a name, a full block ID, or `me`. Output is JSON, except `read`,
 `decisions`, and `claude-session`. Errors are JSON on stderr. Exit codes:
 3 not found, 7 needs target, 9 blocked, 10 name taken, 11 finished,
-12 still live, 124 timeout.
+12 still live, 13 peer down, 124 timeout.
 
 `rx run` gives the program `RX_NAME`, `RX_PARENT`, and `RX_ROLE` (the
 `role` label). Rex does not pass the environment of the caller to the new
 terminal. `[test: rex run probe, 2026-11-27]` One command string with a
 space runs through `sh -c`.
+
+## Sandbox
+
+`rx sandbox ARGS...` runs `rx-sandbox` from the same bin folder.
+It passes each argument unchanged, including `--help` and `-C`.
+See [rx-sandbox](rx-sandbox.md) for config and commands.
+This command does not need Rex.
+Put `sandbox` first. Host options before `sandbox` produce a local-only error.
+
+## Another host
+
+`rx --host <host> <command>` acts on another Rex server. `<host>` is a
+label from `rex hosts`. Only `ls`, `get`, `read`, `send`, and `wait` take
+`--host`. Every other command exits 2 with `usage`.
+
+- `rx` runs `rex -S <host> ...` for each `rex` call of that run. A label
+  does not work in `REX_SERVER`. `[test: REX_SERVER=<label> rex whoami]`
+- `rx` removes `REX_SERVER` from the environment of every `rex` call and of
+  the watcher, with or without `--host`. A stray value cannot point a local
+  `rx` at another server.
+- A host run does not read or write the registry. It does not start the
+  watcher. The registry holds only local terminals.
+- `<t>` is a Rex block label, a session label, or a block ID. A block label
+  is tried first. `me` is not allowed. Two or more block label matches give
+  `usage`: use the block ID. If a session label has several blocks, `rx`
+  picks the one block with a foreground app (`status.app` in `ls`). If not
+  exactly one has it, the result is `usage`.
+- `rx --host <host> ls` lists the blocks that Rex shows, with `name` (the
+  block label), `session_label`, `host`, and `status`. It has no `--label`
+  and no `--all`. Registry labels, `parent`, and `cwd` are not available.
+- `rx --host <host> wait` does not take `--children`.
+- `rx --host <host> send` tags the text with the sender and its machine:
+  `<rx from="NAME@MACHINE" reach="rx --host MACHINE send NAME">`. `MACHINE`
+  is `RX_MACHINE`, or else the short host name of the sender. The receiver
+  replies with the `reach` command. `MACHINE` must be a label that the
+  receiver has in `rex hosts`.
+- `rx --host <host> send` does not take `--force` or `--raw`. It exits 2
+  with `usage`. The sender name, `MACHINE`, and the `--host` label must match
+  `[A-Za-z0-9][A-Za-z0-9._:-]*`. Else it exits 2 with `usage`, before any
+  `rex` call.
+- If `rex whoami` fails for the host, a `rex` error becomes
+  `{"error": {"kind": "peer_down", "message": "cannot reach <host>: peer down"}}`
+  with exit 13. It is not "is gone". Any other `rex` error keeps its own
+  kind.
 
 ## Send
 
@@ -53,6 +103,26 @@ empty, for two checks in a row. Then it pastes the text and presses Enter.
 A user draft holds the message. A plain program gets the text at once.
 `rx send` refuses a `blocked` agent unless you give `--force`. The default
 timeout is 600 seconds.
+
+`rx send --detach` resolves the target and refuses a gone target at once. A
+`blocked` target is not an error. It starts the normal send in a background
+process with a new session and no stdio, and prints
+`{"queued": true, "target": ..., "pid": ...}`. It exits 0 at once. The
+background send keeps the same tag, `--raw`, and `--force`. Use it when the
+caller must not wait, for example a worker that sends its final REPORT.
+
+The background send gets an internal `--wait-blocked` flag. It treats
+`blocked` as not ready and keeps polling. It pastes only when the status is
+`idle` or `done` and the input box is empty. A plain `rx send` has no such
+flag and still refuses a `blocked` agent.
+
+With `--detach`, the default `--timeout` is 3600 seconds. A given `--timeout`
+wins. When the background send fails later (timeout, or the target is gone),
+it appends one JSON line to `$XDG_STATE_HOME/hc/rx/send-failures.log`
+(`~/.local/state/hc/rx/send-failures.log` by default):
+`{"time": ..., "target": ..., "kind": ..., "message": ...}`.
+
+A foreground `rx send` keeps the caller `working` during this wait. An `rx wait` on the caller can then time out (exit 124). `[test: owner to h, 2026-11-28]`
 
 It wraps the text in a tag: `<rx from="o-topic">text</rx>`. A message to
 your own child also has `reach="rx send <you> when done or stuck"`. A
@@ -122,7 +192,10 @@ They do not depend on the terminal. `[unverified]` with Rex.
 - Any process of your user can type into a Rex terminal. The tag is a
   convention, not a proof of the sender.
 - `rx` has no `exec`, `file`, `put`, or `--on`. For another machine, use
-  `rex -S <host>` and `rex cp`.
+  `rx --host <host>` for `ls`, `get`, `read`, `send`, and `wait`. Use
+  `rex -S <host>` and `rex cp` for the rest.
+- `rx --host` reaches only hosts in `rex hosts`. It cannot start, stop, label,
+  or press keys on another machine. The h of that machine does that.
 - `rx` does not resume programs after a reboot. The rules forbid
   `--resume` for goals.
 

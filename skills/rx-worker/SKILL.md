@@ -40,7 +40,7 @@ first:
 - `impl`: Follow `build` rules. Do the plan in order.
 - `research`: Answer the question. Do not edit repo files.
 - `review`: Review the diff for the goal, bugs, tests, and repo rules. Do not
-  edit repo files. Run the product and the tests only with `hc-sandbox`, or
+  edit repo files. Run the product and the tests only with `rx-sandbox`, or
   write "not run". Fetch the exact head SHA, and name it in the result. Give
   each finding with `file:line`. Write `pass at <sha>` or
   `changes requested at <sha>`.
@@ -48,9 +48,11 @@ first:
 
 ## Build and run
 
-Run changed products with `hc-sandbox build`, `up`, and `test`. Read
-`.hc-sandbox/out/` screenshots. Without `hc-sandbox.toml`,
-run `hc-sandbox --help`.
+Preview images with [rx-show](../../bin/rx-show.md), not `chafa`.
+
+Run products with `rx-sandbox build`, `up`, and `test`. Read
+`.rx-sandbox/out/` screenshots. Without `rx-sandbox.toml` or `hc-sandbox.toml`,
+run `rx-sandbox --help`.
 
 ## Decide, then report
 
@@ -65,7 +67,7 @@ or prompt other agents. Do not change the Rex layout.
 
 ## Report
 
-Replace the report at the path in your first prompt:
+Replace the report named in your first prompt:
 
 ```markdown
 # <worker-name> report
@@ -87,7 +89,7 @@ status: done | needs-input | failed | in-progress
 Then send your owner one line. End your turn:
 
 ```sh
-rx send <owner> "REPORT: <report path> status=<status>"
+rx send --detach <owner> "REPORT: <report path> status=<status>"
 ```
 
 If rx fails, end your turn.

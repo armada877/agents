@@ -20,7 +20,7 @@ class AppTests(unittest.TestCase):
 
     def test_page(self):
         with urllib.request.urlopen(self.base + "/") as response:
-            self.assertIn("Hello from hc-sandbox", response.read().decode())
+            self.assertIn("Hello from rx-sandbox", response.read().decode())
 
     def test_count(self):
         with urllib.request.urlopen(self.base + "/api/count") as response:
