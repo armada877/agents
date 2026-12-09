@@ -40,7 +40,17 @@ See [the storage decision](rx-sandbox-storage.md).
 
 ## Engine
 
-Podman is the default. The user picks the engine for the machine in
+Podman is the default. Use the `--engine` option to pick the engine for one
+command. Put it before the command:
+
+```sh
+rx-sandbox --engine docker build
+rx-sandbox --engine podman build
+```
+
+The order of choice is: the `--engine` option, then the `RX_SANDBOX_ENGINE`
+variable, then the `engine` key of the settings file, then Podman. To set
+the engine for the machine, use
 `${XDG_CONFIG_HOME:-~/.config}/hc/sandbox.toml`:
 
 ```toml
@@ -48,6 +58,8 @@ engine = "docker"
 ```
 
 The `RX_SANDBOX_ENGINE` variable, `podman` or `docker`, overrides the file.
+The `--engine` option overrides both.
+The optional `dns` key sets the Docker build resolver. See the build network.
 The wrapper refuses other values and unknown keys. The commands, the config
 file, and the limits are the same for each engine. The sections below give
 the differences.
@@ -59,7 +71,9 @@ runtime folder. So the Docker config of the user does not apply. The Docker
 command adds proxy settings from that config to each new container, and an
 empty config stops this. A context with TLS files does not work. If the
 daemon has no user namespace or no seccomp filter, `build` stops and the
-other commands give a warning. See the residual risks.
+other commands give a warning. A daemon on a local socket counts as having
+a user namespace when its process maps UID 0 to a non-zero UID. See the
+residual risks.
 
 ## Config file
 
@@ -138,6 +152,20 @@ With Podman, DNS goes to the `pasta` forwarder at `169.254.1.1`, and from
 there to the host resolver. With Docker, DNS goes to the public resolver
 `9.9.9.9`. The filter accepts it as a public address.
 
+With Docker, the user can set another resolver with the `dns` key in the
+settings file. The value is one IPv4 or IPv6 address:
+
+```toml
+engine = "docker"
+dns = "192.0.2.53"
+```
+
+The wrapper refuses any other value. The build uses this address for DNS. If
+the address is not public, the filter accepts UDP and TCP port 53 to this one
+address, before it refuses private addresses. It accepts no other port and no
+other private address. If the address is public, the filter adds no
+exception. Podman ignores the key.
+
 ### The run step
 
 With Podman, the pod uses an internal network with no DNS. The app and the
@@ -147,8 +175,10 @@ the code from its image. Rebuild to change it.
 Docker has no pods. A Docker internal network also lets a container connect
 to host services on its gateway address. So the wrapper makes its own pod:
 
-1. A holder container joins an internal network, with the pod name as its
-   host name and the published port. It has no capabilities and only waits.
+1. A holder container joins a network, with the pod name as its host name
+   and the published port. It has no capabilities and only waits. The
+   network is internal. With `up --publish`, Docker cannot publish a port
+   from an internal network. So the network is then a normal bridge network.
 2. A second container joins the network namespace of the holder with only
    `NET_ADMIN`. It loads `rx-sandbox.d/run.nft` and stops.
 3. The app and the browser join the network namespace of the holder.
@@ -157,6 +187,9 @@ The rules accept replies and connections to the addresses of the namespace.
 They refuse each other new outgoing connection, also to the gateway. They
 refuse the Docker DNS server at `127.0.0.11`. The app and the browser have no
 `NET_ADMIN`, so they cannot change the rules.
+
+The bridge gateway is not an address of the namespace. So the rules refuse
+it, as they refuse each host address. A test checks this.
 
 The browser container has headless Chromium. The wrapper copies each
 screenshot from the browser into `.rx-sandbox/out/` in the worktree. Git
@@ -228,21 +261,48 @@ file and does not write through an old link.
   `userns-remap`. If the engine does not answer, `build` stops. A Docker
   daemon that runs as root with no remap gives the builder `SYS_ADMIN` as
   host root, so `build` refuses it. The other commands only print a warning.
+- Docker has one more accepted case. The daemon can run in a user namespace
+  that the engine does not report, for example inside a Sysbox container.
+  The wrapper accepts this daemon only if all of these are true:
+  - The daemon address is a local `unix://` socket.
+  - `SO_PEERCRED` on a connection to the socket gives a process ID that is
+    not zero.
+  - In `/proc/<pid>/uid_map` of that process, UID 0 maps to a UID that is
+    not 0.
+  - The name that the daemon reports in `docker info` is the host name of
+    this machine. A local proxy that forwards to a remote daemon gets the
+    name of the remote daemon, so it fails this check.
+
+  For a TCP address, an SSH address, a process ID of zero, a map that the
+  wrapper cannot read, or a name that is empty, different, or not readable,
+  `build` keeps the refusal. The seccomp check applies in each case.
+- The Docker namespace check guards against a wrong configuration. It does
+  not guard against a hostile local user. A remote daemon with the same host
+  name passes it. A process that can listen on the socket path can also
+  pass the checks.
 - The engine check reads what the engine reports. The engine can report
   seccomp support and still run a container with no filter. So the builder
   also reads `/proc/self/status` before it builds. If it has no active
   seccomp filter, the build stops. Each `RUN` step inherits this filter.
-- The checks do not measure the UID map. They do not judge the seccomp
-  profile. The engine default profile applies. A profile made for
+- The checks read the UID map only for the Docker daemon behind a local
+  socket. They do not measure the UID map of a container. They do not judge
+  the seccomp profile. The engine default profile applies. A profile made for
   `SYS_ADMIN` permits more calls than a profile for a plain step.
 - With Docker, any user of the daemon can see, stop, or change the sandbox
   containers.
+- With Docker and `up --publish`, the run step has a normal bridge network
+  and one egress lock, `run.nft`. Without `--publish`, the network is
+  internal and `run.nft` is the second lock. The holder container has no
+  filter between its start and the load of the rules. It only waits, and
+  the app and the browser start after the load.
 
 - The build step can send data to any public address. A build can leak the
   worktree contents.
 - With Podman, DNS in the build step uses the host resolver. A build can
   resolve tailnet names. It cannot connect to them. With Docker, DNS goes to
-  `9.9.9.9`, so that resolver sees each name that a build looks up.
+  `9.9.9.9`, so that resolver sees each name that a build looks up. If the
+  user sets `dns` to a private address, a build can look up internal names
+  but cannot connect to them. The resolver of the user sees each name.
 - The app can write to the cache volume. Each worktree has its own cache
   volume and layer store.
 - The builder has `SYS_ADMIN` and `SYS_CHROOT` in the user namespace of the

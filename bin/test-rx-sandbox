@@ -4,6 +4,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 import contextlib
+import errno
 import io
 import json
 import os
@@ -347,6 +348,22 @@ class PinnedWorktreeTests(unittest.TestCase):
 
 
 class ArgumentTests(unittest.TestCase):
+    def test_engine_flag_comes_before_the_command(self):
+        for engine in module.ENGINES:
+            with self.subTest(engine=engine):
+                self.assertEqual(module.parse_args(["--engine", engine, "build"]).engine, engine)
+        self.assertIsNone(module.parse_args(["build"]).engine)
+
+    def test_engine_flag_refuses_an_unknown_engine(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            module.parse_args(["--engine", "lxc", "build"])
+
+    def test_help_shows_the_engine_flag(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            module.parse_args(["--help"])
+        self.assertIn("--engine {podman,docker}", out.getvalue())
+
     def test_publish_takes_no_address(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             module.parse_args(["up", "--publish", "0.0.0.0:8080"])
@@ -768,6 +785,7 @@ class EngineTests(unittest.TestCase):
     def setUp(self):
         module.engine.cache_clear()
         self.addCleanup(module.engine.cache_clear)
+        self.addCleanup(module.select_engine, None)
         self.config = tempfile.TemporaryDirectory()
         self.addCleanup(self.config.cleanup)
         environ = unittest.mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self.config.name})
@@ -799,6 +817,29 @@ class EngineTests(unittest.TestCase):
             with unittest.mock.patch.dict(os.environ, {"RX_SANDBOX_ENGINE": "podman"}):
                 self.assertEqual(module.engine_name(), "podman")
 
+    def test_flag_wins_over_the_variable_and_the_file(self):
+        self.write_settings('engine = "podman"\n')
+        with unittest.mock.patch.dict(os.environ, {module.ENGINE_VARIABLE: "podman"}):
+            module.select_engine("docker")
+            self.assertEqual(module.engine().name, "docker")
+
+    def test_flag_replaces_an_engine_that_is_cached(self):
+        self.assertEqual(module.engine().name, "podman")
+        module.select_engine("docker")
+        self.assertEqual(module.engine().name, "docker")
+
+    def test_no_flag_keeps_the_order_of_choice(self):
+        module.select_engine(None)
+        self.write_settings('engine = "docker"\n')
+        self.assertEqual(module.engine().name, "docker")
+
+    def test_run_selects_the_flag_engine(self):
+        args = module.parse_args(["--engine", "docker", "ls"])
+        with unittest.mock.patch.object(module, "list_sandboxes", return_value=0), \
+                unittest.mock.patch.object(module, "warn_about_engine"):
+            module.run(args)
+        self.assertEqual(module.engine().name, "docker")
+
     def test_unknown_engine_is_refused(self):
         with unittest.mock.patch.dict(os.environ, {module.ENGINE_VARIABLE: "lxc"}), \
                 self.assertRaises(module.SandboxError):
@@ -820,12 +861,29 @@ def fake_engine(calls, stdout=""):
 class DockerTests(unittest.TestCase):
     def setUp(self):
         self.sandbox = module.Sandbox(Path("/w"), module.parse_config({"name": "app", "port": 8000}))
+        patcher = unittest.mock.patch.object(module, "daemon_in_remapped_namespace", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def create_network(self, ports):
+        calls = []
+        with fake_engine(calls), unittest.mock.patch.object(module, "exists", return_value=True):
+            module.Docker().create_run_network(self.sandbox, ports)
+        return calls
+
+    def test_network_is_internal_when_nothing_is_published(self):
+        self.assertEqual(self.create_network([])[0],
+                         ("network", "create", "--internal", *self.sandbox.labels(), self.sandbox.network))
+
+    def test_network_is_a_normal_bridge_when_a_port_is_published(self):
+        self.assertEqual(self.create_network(["--publish", "127.0.0.1::8000"])[0],
+                         ("network", "create", *self.sandbox.labels(), self.sandbox.network))
 
     def test_run_filter_loads_before_the_app_starts(self):
         calls = []
         with fake_engine(calls), unittest.mock.patch.object(module, "exists", return_value=True):
             app, browser = module.Docker().create_run_network(self.sandbox, ["--publish", "127.0.0.1::8000"])
-        self.assertEqual(calls[0], ("network", "create", "--internal", *self.sandbox.labels(), self.sandbox.network))
+        self.assertEqual(calls[0], ("network", "create", *self.sandbox.labels(), self.sandbox.network))
         infra, run_filter = calls[1], calls[2]
         self.assertEqual(infra[infra.index("--name") + 1], self.sandbox.infra)
         self.assertEqual(infra[infra.index("--network") + 1], self.sandbox.network)
@@ -863,8 +921,9 @@ class DockerTests(unittest.TestCase):
         self.assertEqual(asked, [self.sandbox.infra])
         self.assertIn("http://127.0.0.1:41234/", output.getvalue())
 
-    def test_egress_uses_a_public_resolver(self):
-        args = module.Docker().egress_network_args()
+    def test_egress_uses_a_public_resolver_by_default(self):
+        with unittest.mock.patch.object(module, "settings_file", return_value=Path("/nonexistent/sandbox.toml")):
+            args = module.Docker().egress_network_args()
         self.assertFalse(module.ipaddress.ip_address(args[args.index("--dns") + 1]).is_private)
 
     def test_list_shows_one_row_for_each_sandbox(self):
@@ -896,9 +955,182 @@ class DockerTests(unittest.TestCase):
         self.assertEqual([call[0] for call in calls], ["info"])
 
 
+class DnsSettingTests(unittest.TestCase):
+    def configured(self, text):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Path(directory) / "sandbox.toml"
+            if text is not None:
+                settings.write_text(text)
+            with unittest.mock.patch.object(module, "settings_file", return_value=settings):
+                return module.configured_dns()
+
+    def test_dns_defaults_to_the_public_resolver(self):
+        self.assertEqual(str(self.configured(None)), module.DOCKER_DNS)
+
+    def test_dns_accepts_one_address(self):
+        for value in ("192.0.2.53", "2001:db8::53", "9.9.9.9"):
+            with self.subTest(value=value):
+                self.assertEqual(str(self.configured(f'dns = "{value}"\n')), value)
+
+    def test_dns_refuses_anything_else(self):
+        for value in ('"ns.example.test"', '"192.0.2.53, 192.0.2.54"', '"192.0.2.0/24"', '"1.1.1.1 }; flush ruleset"',
+                      '"fe80::1%eth0"', '"192.0.2.53\\n"', "53", '["192.0.2.53"]', '""'):
+            with self.subTest(value=value), self.assertRaisesRegex(module.SandboxError, "dns must be"):
+                self.configured(f"dns = {value}\n")
+
+    def test_dns_is_a_known_settings_key(self):
+        self.assertIn("dns", module.SETTINGS_KEYS)
+
+    def test_docker_sends_dns_to_the_egress_network(self):
+        for address in ("192.0.2.53", "9.9.9.9"):
+            with self.subTest(address=address), unittest.mock.patch.object(
+                    module, "configured_dns", return_value=module.ipaddress.ip_address(address)):
+                args = module.Docker().egress_network_args()
+                self.assertEqual(args[args.index("--dns") + 1], address)
+
+    def test_only_a_non_public_resolver_gets_a_filter_exception(self):
+        for address, expected in (("192.0.2.53", ["--env", "RX_SANDBOX_DNS=192.0.2.53"]), ("9.9.9.9", []), ("10.1.2.3", ["--env", "RX_SANDBOX_DNS=10.1.2.3"]),
+                                  ("fd00::53", ["--env", "RX_SANDBOX_DNS=fd00::53"])):
+            with self.subTest(address=address), unittest.mock.patch.object(
+                    module, "configured_dns", return_value=module.ipaddress.ip_address(address)):
+                self.assertEqual(module.Docker().egress_setup_args(), expected)
+
+    def test_podman_never_gets_a_filter_exception(self):
+        self.assertEqual(module.Podman().egress_setup_args(), [])
+
+    def test_egress_setup_passes_the_exception_before_the_image(self):
+        calls = []
+        sandbox = module.Sandbox(Path("/w"), module.parse_config({"name": "app", "port": 8000}))
+        with fake_engine(calls), unittest.mock.patch.object(module, "engine", return_value=module.Docker()), \
+                unittest.mock.patch.object(module, "configured_dns",
+                                           return_value=module.ipaddress.ip_address("10.1.2.3")), \
+                unittest.mock.patch.object(module, "ensure_asset_image", return_value="egress-image"), \
+                unittest.mock.patch.object(module, "remove_container"), \
+                unittest.mock.patch.object(module, "host_addresses", return_value=[]):
+            with module.egress_filter(sandbox):
+                pass
+        setup = calls[1]
+        self.assertLess(setup.index("RX_SANDBOX_DNS=10.1.2.3"), setup.index("egress-image"))
+
+    def test_egress_rules_accept_dns_only_on_port_53_before_the_private_refusal(self):
+        rules = (module.ASSETS / "egress.nft").read_text().splitlines()
+        refusal = next(index for index, line in enumerate(rules) if "0.0.0.0/8" in line and "reject" in line)
+        refusal6 = next(index for index, line in enumerate(rules) if "!= 2000::/3" in line)
+        accept4 = next(index for index, line in enumerate(rules) if "@dns4" in line and "accept" in line)
+        accept6 = next(index for index, line in enumerate(rules) if "@dns6" in line and "accept" in line)
+        self.assertLess(accept4, refusal)
+        self.assertLess(accept6, refusal6)
+        for index in (accept4, accept6):
+            self.assertIn("th dport 53", rules[index])
+
+    def test_start_script_adds_only_the_validated_address(self):
+        script = (module.ASSETS / "egress-start.sh").read_text()
+        self.assertIn('"{ $RX_SANDBOX_DNS }"', script)
+        self.assertIn("dns4", script)
+        self.assertIn("dns6", script)
+
+
+class DaemonNamespaceTests(unittest.TestCase):
+    SECCOMP_ONLY = '["name=seccomp,profile=builtin"]'
+
+    def problems(self, remapped):
+        with fake_engine([], self.SECCOMP_ONLY), \
+                unittest.mock.patch.object(module, "daemon_in_remapped_namespace", return_value=remapped):
+            return module.Docker().isolation_problems()
+
+    def test_remapped_daemon_with_seccomp_is_accepted(self):
+        self.assertEqual(self.problems(True), [])
+
+    def test_unmapped_daemon_is_refused(self):
+        self.assertIn("the Docker daemon runs as root with no user namespace remap", self.problems(False))
+
+    def test_remapped_daemon_with_no_seccomp_is_refused(self):
+        with fake_engine([], '["name=seccomp,profile=unconfined"]'), \
+                unittest.mock.patch.object(module, "daemon_in_remapped_namespace", return_value=True):
+            self.assertEqual(module.Docker().isolation_problems(), ["Docker has no seccomp filter"])
+
+    def test_only_a_unix_address_is_local(self):
+        for address, path in (("unix:///var/run/docker.sock", "/var/run/docker.sock"),
+                              ("tcp://127.0.0.1:2375", None), ("ssh://host", None), ("unix://", None)):
+            with self.subTest(address=address):
+                self.assertEqual(module.local_socket_path(address), path)
+
+    def test_root_map_must_point_away_from_host_root(self):
+        for text, remapped in (("0 100000 65536\n", True),
+                               ("         0          0 4294967295\n", False),
+                               ("0 0 1000\n", False),
+                               ("1000 0 1\n", False),
+                               ("", False), ("not a map\n", False)):
+            with self.subTest(text=text):
+                self.assertEqual(module.root_is_remapped(text), remapped)
+
+    def test_unreadable_map_is_not_remapped(self):
+        self.assertFalse(module.process_root_is_remapped(2 ** 22 + 1))
+
+    def test_peer_pid_of_a_live_socket_is_the_listener(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "d.sock")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+                server.bind(path)
+                server.listen(1)
+                self.assertEqual(module.socket_peer_pid(path), os.getpid())
+
+    def test_peer_pid_is_zero_when_nothing_listens(self):
+        self.assertEqual(module.socket_peer_pid("/nonexistent/docker.sock"), 0)
+
+    def check(self, address, pid, map_text, name_is_local=True):
+        with unittest.mock.patch.object(module, "docker_host", return_value=address), \
+                unittest.mock.patch.object(module, "socket_peer_pid", return_value=pid), \
+                unittest.mock.patch.object(module, "daemon_name_is_local_host", return_value=name_is_local), \
+                unittest.mock.patch.object(module, "process_root_is_remapped",
+                                           side_effect=lambda found: module.root_is_remapped(map_text)):
+            return module.daemon_in_remapped_namespace()
+
+    def test_proxy_to_a_daemon_with_another_name_is_refused(self):
+        self.assertFalse(self.check("unix:///run/docker.sock", 42, "0 100000 65536\n", name_is_local=False))
+
+    def daemon_name_check(self, stdout, returncode=0, host="builder-host"):
+        result = subprocess.CompletedProcess([], returncode, stdout, "")
+        with unittest.mock.patch.object(module, "run_engine", return_value=result) as run, \
+                unittest.mock.patch.object(module.socket, "gethostname", return_value=host):
+            answer = module.daemon_name_is_local_host()
+        self.assertEqual(run.call_args.args, ("info", "--format", "{{.Name}}"))
+        return answer
+
+    def test_daemon_with_the_name_of_this_host_is_accepted(self):
+        self.assertTrue(self.daemon_name_check("builder-host\n"))
+
+    def test_daemon_with_another_name_is_refused(self):
+        self.assertFalse(self.daemon_name_check("remote-host\n"))
+
+    def test_daemon_name_that_cannot_be_read_is_refused(self):
+        self.assertFalse(self.daemon_name_check("builder-host\n", returncode=1))
+
+    def test_empty_daemon_name_is_refused(self):
+        for stdout in ("", "\n"):
+            with self.subTest(stdout=stdout):
+                self.assertFalse(self.daemon_name_check(stdout, host=""))
+                self.assertFalse(self.daemon_name_check(stdout))
+
+    def test_local_socket_with_remapped_peer_is_accepted(self):
+        self.assertTrue(self.check("unix:///run/docker.sock", 42, "0 100000 65536\n"))
+
+    def test_remote_or_unknown_daemon_is_refused(self):
+        remapped = "0 100000 65536\n"
+        for address, pid, text in (("tcp://10.0.0.1:2375", 42, remapped), ("ssh://host", 42, remapped),
+                                   ("unix:///run/docker.sock", 0, remapped),
+                                   ("unix:///run/docker.sock", 42, "0 0 4294967295\n"),
+                                   ("unix:///run/docker.sock", 42, "")):
+            with self.subTest(address=address, pid=pid, text=text):
+                self.assertFalse(self.check(address, pid, text))
+
+
 class BuildIsolationTests(unittest.TestCase):
     def setUp(self):
         self.sandbox = module.Sandbox(Path("/w"), module.parse_config({"name": "app", "port": 8000}))
+        patcher = unittest.mock.patch.object(module, "daemon_in_remapped_namespace", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def assert_build_stops(self, engine, answer, returncode, message):
         calls = []
@@ -1132,6 +1364,22 @@ class EscapeTests(unittest.TestCase):
         states = probe_states(result.stdout)
         for target in [*self.blocked, self.public]:
             self.assertEqual(states.get(target), "closed", target)
+
+    @unittest.skipUnless(module.engine_name() == "docker", "only Docker makes a bridge network for a published port")
+    def test_run_cannot_reach_the_bridge_gateway(self):
+        network = module.Sandbox(self.worktree.resolve(), module.parse_config(
+            module.tomllib.loads((self.worktree / "rx-sandbox.toml").read_text()))).network
+        gateway = module.run_engine("network", "inspect", "--format", "{{(index .IPAM.Config 0).Gateway}}", network,
+                                    capture=True).stdout.strip()
+        with socket.socket() as listener:
+            listener.bind((gateway, 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            with socket.create_connection((gateway, port), timeout=3):
+                pass
+            code, output = self.run_in_app(
+                f"import socket,sys; s=socket.socket(); s.settimeout(3); sys.exit(s.connect_ex(({gateway!r}, {port})))")
+        self.assertIn(code, (errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ETIMEDOUT), output)
 
     def test_home_files_are_absent(self):
         home = Path.home()
