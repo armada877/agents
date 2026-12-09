@@ -37,6 +37,7 @@ rx wait --children any|all [--timeout S]
 rx label <t> decision="<one line>" decision-kind=approval
 rx kill <t>; rx rm <t>
 rx decisions
+rx sandbox ARGS...
 rx claude-session <t> [--id]
 rx --host <host> ls|get|read|send|wait ...
 ```
@@ -50,6 +51,13 @@ rx --host <host> ls|get|read|send|wait ...
 `role` label). Rex does not pass the environment of the caller to the new
 terminal. `[test: rex run probe, 2026-11-27]` One command string with a
 space runs through `sh -c`.
+
+## Sandbox
+
+`rx sandbox ARGS...` runs `rx-sandbox` from the same bin folder.
+It passes each argument unchanged, including `--help` and `-C`.
+See [rx-sandbox](rx-sandbox.md) for config and commands.
+This command does not need Rex.
 
 ## Another host
 

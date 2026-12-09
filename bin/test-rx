@@ -54,6 +54,15 @@ class Base(unittest.TestCase):
             state.write_record(item)
 
 
+class SandboxTests(unittest.TestCase):
+    def test_forward_all_arguments(self):
+        binary = str(Path(rx.__file__).resolve().parent / "rx-sandbox")
+        for args in ([], ["--help"], ["-C", "folder with spaces", "exec", "--", "echo", "hello"]):
+            with self.subTest(args=args), patch.object(rx.os, "execv") as execute:
+                rx.main(["sandbox", *args])
+                execute.assert_called_once_with(binary, [binary, *args])
+
+
 class InputTests(unittest.TestCase):
     def test_placeholders_are_empty(self):
         for text in ("Ask Codex to do anything", "Ask a follow-up question", 'Try "fix the bug"', ""):

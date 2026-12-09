@@ -20,7 +20,7 @@ each line. These rules come first:
 - Do not change the system: firewall, SSH, keys, VPN, services, users, or
   packages. Do not run `sudo`. Give the user the exact command.
 - Do not edit the repo under review. Do not push.
-- Run the product only with `hc-sandbox`. Otherwise write "not run".
+- Run the product only with `rx-sandbox`. Otherwise write "not run".
 - Findings stay in the system store. Never put a finding in a PR, an issue,
   a comment, a commit of a public repo, or a label.
 - Web queries carry only software names and versions. Never send addresses,
@@ -47,7 +47,7 @@ Read its layout with
    check both the code and security in this review. Give each finding with
    `file:line` and a severity. Do not review drafts or deploy plans.
    Add no new check unless you find a high severity problem.
-4. Run tests in `hc-sandbox` when they help. Record each command and result.
+4. Run tests in `rx-sandbox` when they help. Record each command and result.
 5. Write the result to `reviews/<date>-<repo>-<sha7>.md` in the store. The
    first line is `pass at <sha>` or `changes requested at <sha>`.
    The next line is `Repo: <repo name>`.
