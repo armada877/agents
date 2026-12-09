@@ -58,6 +58,7 @@ space runs through `sh -c`.
 It passes each argument unchanged, including `--help` and `-C`.
 See [rx-sandbox](rx-sandbox.md) for config and commands.
 This command does not need Rex.
+Put `sandbox` first. Host options before `sandbox` produce a local-only error.
 
 ## Another host
 
