@@ -1078,12 +1078,39 @@ class DaemonNamespaceTests(unittest.TestCase):
     def test_peer_pid_is_zero_when_nothing_listens(self):
         self.assertEqual(module.socket_peer_pid("/nonexistent/docker.sock"), 0)
 
-    def check(self, address, pid, map_text):
+    def check(self, address, pid, map_text, name_is_local=True):
         with unittest.mock.patch.object(module, "docker_host", return_value=address), \
                 unittest.mock.patch.object(module, "socket_peer_pid", return_value=pid), \
+                unittest.mock.patch.object(module, "daemon_name_is_local_host", return_value=name_is_local), \
                 unittest.mock.patch.object(module, "process_root_is_remapped",
                                            side_effect=lambda found: module.root_is_remapped(map_text)):
             return module.daemon_in_remapped_namespace()
+
+    def test_proxy_to_a_daemon_with_another_name_is_refused(self):
+        self.assertFalse(self.check("unix:///run/docker.sock", 42, "0 100000 65536\n", name_is_local=False))
+
+    def daemon_name_check(self, stdout, returncode=0, host="builder-host"):
+        result = subprocess.CompletedProcess([], returncode, stdout, "")
+        with unittest.mock.patch.object(module, "run_engine", return_value=result) as run, \
+                unittest.mock.patch.object(module.socket, "gethostname", return_value=host):
+            answer = module.daemon_name_is_local_host()
+        self.assertEqual(run.call_args.args, ("info", "--format", "{{.Name}}"))
+        return answer
+
+    def test_daemon_with_the_name_of_this_host_is_accepted(self):
+        self.assertTrue(self.daemon_name_check("builder-host\n"))
+
+    def test_daemon_with_another_name_is_refused(self):
+        self.assertFalse(self.daemon_name_check("remote-host\n"))
+
+    def test_daemon_name_that_cannot_be_read_is_refused(self):
+        self.assertFalse(self.daemon_name_check("builder-host\n", returncode=1))
+
+    def test_empty_daemon_name_is_refused(self):
+        for stdout in ("", "\n"):
+            with self.subTest(stdout=stdout):
+                self.assertFalse(self.daemon_name_check(stdout, host=""))
+                self.assertFalse(self.daemon_name_check(stdout))
 
     def test_local_socket_with_remapped_peer_is_accepted(self):
         self.assertTrue(self.check("unix:///run/docker.sock", 42, "0 100000 65536\n"))

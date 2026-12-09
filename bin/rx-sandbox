@@ -583,12 +583,18 @@ def process_root_is_remapped(pid):
         return False
 
 
+def daemon_name_is_local_host():
+    result = run_engine("info", "--format", "{{.Name}}", capture=True, check=False, quiet=True)
+    name = result.stdout.strip() if result.returncode == 0 else ""
+    return bool(name) and name == socket.gethostname()
+
+
 def daemon_in_remapped_namespace():
     path = local_socket_path(docker_host())
     if path is None:
         return False
     pid = socket_peer_pid(path)
-    return pid > 0 and process_root_is_remapped(pid)
+    return pid > 0 and process_root_is_remapped(pid) and daemon_name_is_local_host()
 
 
 ENGINES = {engine.name: engine for engine in (Podman, Docker)}

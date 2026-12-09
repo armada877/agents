@@ -269,10 +269,17 @@ file and does not write through an old link.
     not zero.
   - In `/proc/<pid>/uid_map` of that process, UID 0 maps to a UID that is
     not 0.
+  - The name that the daemon reports in `docker info` is the host name of
+    this machine. A local proxy that forwards to a remote daemon gets the
+    name of the remote daemon, so it fails this check.
 
-  For a TCP address, an SSH address, a process ID of zero, or a map that the
-  wrapper cannot read, `build` keeps the refusal. The seccomp check applies
-  in each case.
+  For a TCP address, an SSH address, a process ID of zero, a map that the
+  wrapper cannot read, or a name that is empty, different, or not readable,
+  `build` keeps the refusal. The seccomp check applies in each case.
+- The Docker namespace check guards against a wrong configuration. It does
+  not guard against a hostile local user. A remote daemon with the same host
+  name passes it. A process that can listen on the socket path can also
+  pass the checks.
 - The engine check reads what the engine reports. The engine can report
   seccomp support and still run a container with no filter. So the builder
   also reads `/proc/self/status` before it builds. If it has no active
