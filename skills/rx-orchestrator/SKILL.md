@@ -79,7 +79,8 @@ rx-sandbox down
 ```
 
 Read output and `.rx-sandbox/out/` screenshots. Send each finding to the build
-worker. Repeat after each fix. Run `rx-sandbox --help` for config.
+worker. Repeat after each fix.
+Without `rx-sandbox.toml` or `hc-sandbox.toml`, run `rx-sandbox --help` for config.
 
 ## Ask the user
 

@@ -51,7 +51,7 @@ first:
 Preview images with [rx-show](../../bin/rx-show.md), not `chafa`.
 
 Run changed products with `rx-sandbox build`, `up`, and `test`. Read
-`.rx-sandbox/out/` screenshots. Without `rx-sandbox.toml`,
+`.rx-sandbox/out/` screenshots. Without `rx-sandbox.toml` or `hc-sandbox.toml`,
 run `rx-sandbox --help`.
 
 ## Decide, then report

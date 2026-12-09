@@ -28,7 +28,7 @@ module = module_from_spec(spec_from_loader(loader.name, loader))
 loader.exec_module(module)
 
 EXAMPLE = BIN.parent / "examples" / "sandbox-hello"
-E2E = os.environ.get("RX_SANDBOX_E2E") == "1"
+E2E = os.environ.get("RX_SANDBOX_E2E", os.environ.get("HC_SANDBOX_E2E")) == "1"
 E2E_ROOT = module.worktrees_root() / "rx-sandbox-test"
 
 
@@ -96,6 +96,19 @@ class ConfigTests(unittest.TestCase):
         config = module.parse_config({"name": "app"})
         self.assertEqual(config.containerfile, "Containerfile")
         self.assertIsNone(config.port)
+
+    def test_unknown_key_error_names_the_loaded_file(self):
+        for filename in ("rx-sandbox.toml", "hc-sandbox.toml"):
+            with self.subTest(filename=filename), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / filename).write_text('name = "app"\nunknown = true\n')
+                fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    with self.assertRaises(module.SandboxError) as caught:
+                        module.load_config(fd)
+                    self.assertEqual(str(caught.exception), f"unknown keys in {filename}: unknown")
+                finally:
+                    os.close(fd)
 
     def test_unknown_key_is_refused(self):
         with self.assertRaises(module.SandboxError):

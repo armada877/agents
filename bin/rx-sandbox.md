@@ -6,7 +6,8 @@ real product many times, with no dialog for the user.
 
 ## Use it
 
-1. Add `rx-sandbox.toml` and a `Containerfile` to the worktree root.
+1. Add `rx-sandbox.toml` only if the worktree root has neither config file.
+   Keep an existing `hc-sandbox.toml`. The worktree also needs a `Containerfile`.
 2. Run the steps from the worktree, or give the folder with `-C <dir>`:
 
    ```sh
@@ -271,6 +272,7 @@ bin/test-rx-sandbox
 ```
 
 Run the end-to-end and escape tests. They need the engine and the internet.
+The tests also accept `HC_SANDBOX_E2E` when `RX_SANDBOX_E2E` is absent.
 They make temporary worktrees in `~/Work/.worktrees/rx-sandbox-test`:
 
 ```sh
