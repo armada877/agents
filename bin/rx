@@ -854,11 +854,23 @@ def parser():
     claude.set_defaults(func=command_claude_session)
 
     commands.add_parser("watch", help="send notes to parents; rx run starts it").set_defaults(func=command_watch)
+    commands.add_parser("sandbox", help="build, run, and test a worktree").set_defaults(func=command_sandbox)
     return root
+
+
+def command_sandbox(args):
+    binary = Path(__file__).resolve().parent / "rx-sandbox"
+    os.execv(str(binary), [str(binary), *args.args])
 
 
 def main(argv=None):
     global HOST
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "sandbox":
+        return command_sandbox(argparse.Namespace(args=argv[1:]))
+    if (len(argv) > 2 and argv[0] in ("--host", "-S") and argv[2] == "sandbox"
+            or len(argv) > 1 and argv[0].startswith("--host=") and argv[1] == "sandbox"):
+        parser().error("sandbox runs locally; use rx sandbox ARGS without --host or -S")
     args = parser().parse_args(argv)
     HOST = args.host
     try:

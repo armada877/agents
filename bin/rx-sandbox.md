@@ -1,30 +1,42 @@
-# hc-sandbox
+# rx-sandbox
 
-`hc-sandbox` builds, runs, and tests the product in a worktree. It uses
+`rx-sandbox` builds, runs, and tests the product in a worktree. It uses
 a container engine: rootless Podman or Docker. An agent uses it to run the
 real product many times, with no dialog for the user.
 
 ## Use it
 
-1. Add `hc-sandbox.toml` and a `Containerfile` to the worktree root.
+1. Add `rx-sandbox.toml` only if the worktree root has neither config file.
+   Keep an existing `hc-sandbox.toml`. The worktree also needs a `Containerfile`.
 2. Run the steps from the worktree, or give the folder with `-C <dir>`:
 
    ```sh
-   hc-sandbox build
-   hc-sandbox up
-   hc-sandbox test
-   hc-sandbox exec -- <command> [args...]
-   hc-sandbox logs [--tail N]
-   hc-sandbox down
-   hc-sandbox ls
+   rx-sandbox build
+   rx-sandbox up
+   rx-sandbox test
+   rx-sandbox exec -- <command> [args...]
+   rx-sandbox logs [--tail N]
+   rx-sandbox down
+   rx-sandbox ls
    ```
 
-3. Read the screenshots in `.hc-sandbox/out/` in the worktree.
+3. Read the screenshots in `.rx-sandbox/out/` in the worktree.
 4. Change the code, then run `build`, `up`, and `test` again.
 
 `up --publish` also publishes the app port on `127.0.0.1` with a random host
 port. The command prints the URL. Use it when the user wants to look at the
 app.
+
+## Compatibility
+
+Use `rx sandbox ARGS...` to run the same tool.
+The `hc-sandbox` command remains a relative link to `rx-sandbox`.
+The tool reads `hc-sandbox.toml` only when `rx-sandbox.toml` is absent.
+The nearest parent with either config file wins.
+An invalid new config does not fall back to the old config.
+The tool reads `HC_SANDBOX_ENGINE` when `RX_SANDBOX_ENGINE` is empty or absent.
+New output goes to `.rx-sandbox/out/`. Old output stays in `.hc-sandbox/`.
+See [the storage decision](rx-sandbox-storage.md).
 
 ## Engine
 
@@ -35,7 +47,7 @@ Podman is the default. The user picks the engine for the machine in
 engine = "docker"
 ```
 
-The `HC_SANDBOX_ENGINE` variable, `podman` or `docker`, overrides the file.
+The `RX_SANDBOX_ENGINE` variable, `podman` or `docker`, overrides the file.
 The wrapper refuses other values and unknown keys. The commands, the config
 file, and the limits are the same for each engine. The sections below give
 the differences.
@@ -96,7 +108,7 @@ See `examples/sandbox-hello` for a full example.
 
 ### The build
 
-The engine builds only the files in `hc-sandbox.d/` on the host. These are
+The engine builds only the files in `rx-sandbox.d/` on the host. These are
 the egress, builder, and browser images. With Podman, these builds also get
 `SETFCAP`, because the builder packages set file capabilities. Project builds
 do not get it. Docker builds these images with its default settings.
@@ -104,7 +116,7 @@ do not get it. Docker builds these images with its default settings.
 A project build runs in the builder container. The wrapper sends a copy of
 the worktree to the builder as a tar stream. It reads the worktree through one
 open folder handle, and it opens each file and folder without following links.
-It sends a link as a link. It leaves out `.hc-sandbox`. The builder runs
+It sends a link as a link. It leaves out `.rx-sandbox` and `.hc-sandbox`. The builder runs
 `buildah` with `--isolation chroot` on the copy. Each `RUN` step gets only the
 capabilities in the table. The builder sends a `docker-archive` image back
 on its output, and the engine loads it with `load`.
@@ -116,7 +128,7 @@ this container is on a `pasta` network with `--no-map-gw`. With Docker, it is
 on the default `bridge` network. So base image pulls, `ADD <url>`, and
 `RUN --network=host` all use that network. The egress container has no
 capabilities. It only keeps the network open. A second container joins that
-network with only `NET_ADMIN`, loads `hc-sandbox.d/egress.nft`, and stops
+network with only `NET_ADMIN`, loads `rx-sandbox.d/egress.nft`, and stops
 before the build starts. The rules refuse private, loopback, link-local,
 carrier-grade NAT (the tailnet range), and multicast addresses, and each
 address of the host. IPv6 traffic must go to `2000::/3`. The builder has no
@@ -138,7 +150,7 @@ to host services on its gateway address. So the wrapper makes its own pod:
 1. A holder container joins an internal network, with the pod name as its
    host name and the published port. It has no capabilities and only waits.
 2. A second container joins the network namespace of the holder with only
-   `NET_ADMIN`. It loads `hc-sandbox.d/run.nft` and stops.
+   `NET_ADMIN`. It loads `rx-sandbox.d/run.nft` and stops.
 3. The app and the browser join the network namespace of the holder.
 
 The rules accept replies and connections to the addresses of the namespace.
@@ -147,7 +159,7 @@ refuse the Docker DNS server at `127.0.0.11`. The app and the browser have no
 `NET_ADMIN`, so they cannot change the rules.
 
 The browser container has headless Chromium. The wrapper copies each
-screenshot from the browser into `.hc-sandbox/out/` in the worktree. Git
+screenshot from the browser into `.rx-sandbox/out/` in the worktree. Git
 ignores this folder.
 
 ### Logs
@@ -165,7 +177,7 @@ This default also covers the pod infra container, which takes no log flag.
 | Builder | `none` | The wrapper reads its output directly. |
 | Egress, egress setup | `none` | They have no useful output. |
 | Pod infra, browser | `none` | They only wait. |
-| App | `k8s-file`, 10 MB at most | `hc-sandbox logs` reads it. |
+| App | `k8s-file`, 10 MB at most | `rx-sandbox logs` reads it. |
 
 Docker has no such override file. So each Docker helper container gets
 `--log-driver none`, and the app gets `json-file` with one file of 10 MB at
@@ -183,16 +195,16 @@ gives each `podman` command its own folders:
 | Networks | `~/.local/share/hc-sandbox/networks` |
 | Run state, runtime folder | `/run/user/<uid>/hc-sandbox`, or `hc-sandbox-<uid>` in the real path of `/tmp` |
 
-hc-sandbox uses `/run/user/<uid>` only when it is a mount point of the user with mode 0700, as systemd-logind makes
-it. A plain folder there is lost on a restart, so hc-sandbox uses the `/tmp` folder. `TMPDIR` does not change it.
+rx-sandbox uses `/run/user/<uid>` only when it is a mount point of the user with mode 0700, as systemd-logind makes
+it. A plain folder there is lost on a restart, so rx-sandbox uses the `/tmp` folder. `TMPDIR` does not change it.
 
 If `graph/db.sql` stores another run root, that run root wins. If it stores a graph root or volume path that differs
-from the one hc-sandbox passes, a run root that hc-sandbox cannot use, or a `db.sql` that sqlite cannot read, the error names the database and the
+from the one rx-sandbox passes, a run root that rx-sandbox cannot use, or a `db.sql` that sqlite cannot read, the error names the database and the
 repair: `mv <graph> <graph>.bak-<date>`.
 
 So a plain `podman ps -a`, `podman images`, `podman network ls`, or
 `podman volume ls` shows nothing from the sandbox. Live services do not see
-the sandbox. To see the sandbox, use `hc-sandbox ls`.
+the sandbox. To see the sandbox, use `rx-sandbox ls`.
 
 Docker has one store for each daemon. So `docker ps -a` and the other
 `docker` lists show the sandbox objects. Each object has the `hc-sandbox`
@@ -205,7 +217,7 @@ The worktree must be a folder at least two levels under
 The wrapper finds the home folder in the user database,
 not in `HOME`. It opens the worktree one time, and checks the real path of
 that open folder. Later steps use only this open folder. It reads the config
-file and the Containerfile without following links. It creates `.hc-sandbox`,
+file and the Containerfile without following links. It creates `.rx-sandbox`,
 `out`, and `.gitignore` without following links. It replaces a screenshot
 file and does not write through an old link.
 
@@ -246,7 +258,7 @@ file and does not write through an old link.
 - The builder has no registry credentials. A private base image does not
   work.
 - Chromium runs with `--no-sandbox`. The container is its sandbox.
-- The build gets a copy of the whole worktree, apart from `.hc-sandbox`.
+- The build gets a copy of the whole worktree, apart from `.rx-sandbox` and `.hc-sandbox`.
   Do not keep secrets in the worktree.
 - A real data set needs a decision from the user. The sandbox has no way to
   mount data from outside the worktree.
@@ -256,15 +268,16 @@ file and does not write through an old link.
 Run the unit tests:
 
 ```sh
-bin/test-hc-sandbox
+bin/test-rx-sandbox
 ```
 
 Run the end-to-end and escape tests. They need the engine and the internet.
-They make temporary worktrees in `~/Work/.worktrees/hc-sandbox-test`:
+The tests also accept `HC_SANDBOX_E2E` when `RX_SANDBOX_E2E` is absent.
+They make temporary worktrees in `~/Work/.worktrees/rx-sandbox-test`:
 
 ```sh
-HC_SANDBOX_E2E=1 bin/test-hc-sandbox
-HC_SANDBOX_E2E=1 HC_SANDBOX_ENGINE=docker bin/test-hc-sandbox
+RX_SANDBOX_E2E=1 bin/test-rx-sandbox
+RX_SANDBOX_E2E=1 RX_SANDBOX_ENGINE=docker bin/test-rx-sandbox
 ```
 
 The escape tests start a listener on `127.0.0.1` only. Nothing binds

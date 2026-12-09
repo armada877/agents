@@ -62,9 +62,9 @@ not standing rules.
 
 1. Write the goal in one sentence, in the user's words.
 2. Have the build worker make a rough version fast. Run it in
-   `hc-sandbox`. Get one screenshot or one run output.
+   `rx-sandbox`. Get one screenshot or one run output.
 3. Show it with [`rx-show <file>`](../../bin/rx-show.md). Ask "Approve or deny?" Give the path or
-   `hc-sandbox up --publish` URL.
+   `rx-sandbox up --publish` URL.
 4. Start no review before this answer, unless the work uses real data.
 
 ## Build loop
@@ -72,14 +72,15 @@ not standing rules.
 Run the real product. Unit tests alone are not proof.
 
 ```sh
-hc-sandbox build && hc-sandbox up && hc-sandbox test
-hc-sandbox logs
-hc-sandbox exec -- <command>
-hc-sandbox down
+rx-sandbox build && rx-sandbox up && rx-sandbox test
+rx-sandbox logs
+rx-sandbox exec -- <command>
+rx-sandbox down
 ```
 
-Read output and `.hc-sandbox/out/` screenshots. Send each finding to the build
-worker. Repeat after each fix. Run `hc-sandbox --help` for config.
+Read output and `.rx-sandbox/out/` screenshots. Send each finding to the build
+worker. Repeat after fixes.
+Without `rx-sandbox.toml` or `hc-sandbox.toml`, run `rx-sandbox --help`.
 
 ## Ask the user
 

@@ -54,6 +54,26 @@ class Base(unittest.TestCase):
             state.write_record(item)
 
 
+class SandboxTests(unittest.TestCase):
+    def test_host_options_before_sandbox_are_refused(self):
+        for prefix in (["--host", "remote"], ["--host=remote"], ["-S", "remote"]):
+            for tail in (["--help"], ["build"], ["-C", "folder", "test"]):
+                with self.subTest(prefix=prefix, tail=tail), patch.object(rx.os, "execv") as execute:
+                    with patch("sys.stderr", new_callable=StringIO) as output:
+                        with self.assertRaises(SystemExit) as caught:
+                            rx.main([*prefix, "sandbox", *tail])
+                    self.assertEqual(caught.exception.code, 2)
+                    self.assertIn("sandbox runs locally; use rx sandbox ARGS without --host or -S", output.getvalue())
+                    execute.assert_not_called()
+
+    def test_forward_all_arguments(self):
+        binary = str(Path(rx.__file__).resolve().parent / "rx-sandbox")
+        for args in ([], ["--help"], ["-C", "folder with spaces", "exec", "--", "echo", "hello"]):
+            with self.subTest(args=args), patch.object(rx.os, "execv") as execute:
+                rx.main(["sandbox", *args])
+                execute.assert_called_once_with(binary, [binary, *args])
+
+
 class InputTests(unittest.TestCase):
     def test_placeholders_are_empty(self):
         for text in ("Ask Codex to do anything", "Ask a follow-up question", 'Try "fix the bug"', ""):

@@ -40,7 +40,7 @@ first:
 - `impl`: Follow `build` rules. Do the plan in order.
 - `research`: Answer the question. Do not edit repo files.
 - `review`: Review the diff for the goal, bugs, tests, and repo rules. Do not
-  edit repo files. Run the product and the tests only with `hc-sandbox`, or
+  edit repo files. Run the product and the tests only with `rx-sandbox`, or
   write "not run". Fetch the exact head SHA, and name it in the result. Give
   each finding with `file:line`. Write `pass at <sha>` or
   `changes requested at <sha>`.
@@ -50,9 +50,9 @@ first:
 
 Preview images with [rx-show](../../bin/rx-show.md), not `chafa`.
 
-Run changed products with `hc-sandbox build`, `up`, and `test`. Read
-`.hc-sandbox/out/` screenshots. Without `hc-sandbox.toml`,
-run `hc-sandbox --help`.
+Run products with `rx-sandbox build`, `up`, and `test`. Read
+`.rx-sandbox/out/` screenshots. Without `rx-sandbox.toml` or `hc-sandbox.toml`,
+run `rx-sandbox --help`.
 
 ## Decide, then report
 
