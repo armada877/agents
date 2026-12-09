@@ -8,13 +8,13 @@ Branch from `origin/main`:
 
 ```sh
 git -C <repo> fetch origin
-git -C <repo> worktree add ~/.herdr/worktrees/<repo>/<topic> -b <topic> origin/main
+git -C <repo> worktree add ~/Work/.worktrees/<repo>/<topic> -b <topic> origin/main
 ```
 
 For a repo with no remote, run this instead. Add no remote.
 
 ```sh
-git -C <repo> worktree add ~/.herdr/worktrees/<repo>/<topic> -b <topic> main
+git -C <repo> worktree add ~/Work/.worktrees/<repo>/<topic> -b <topic> main
 ```
 
 ## Install

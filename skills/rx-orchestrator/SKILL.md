@@ -104,7 +104,7 @@ Start other workers for review, parallel work, security, or service tasks.
 One worker edits a worktree at a time. Make worktrees for parallel edits:
 
 ```sh
-git worktree add ~/.herdr/worktrees/<repo>/<slug> -b <slug> origin/main
+git worktree add ~/Work/.worktrees/<repo>/<slug> -b <slug> origin/main
 ```
 
 Start each worker as your child. It opens as a tab in your Rex session:

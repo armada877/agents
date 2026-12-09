@@ -151,16 +151,17 @@ def home_dir():
 
 
 def worktrees_root():
-    return home_dir() / ".herdr" / "worktrees"
+    return home_dir() / "Work" / ".worktrees"
 
 
-def check_worktree(worktree, root):
+def check_worktree(worktree, root=None):
+    roots = (root,) if root is not None else (worktrees_root(), home_dir() / ".herdr" / "worktrees")
     require(SAFE_PATH.match(str(worktree)), f"worktree path has characters that container mounts cannot use: {worktree}")
-    require(worktree.is_relative_to(root) and len(worktree.relative_to(root).parts) >= 2,
-            f"the worktree must be a folder at least two levels under {root}")
+    require(any(worktree.is_relative_to(base) and len(worktree.relative_to(base).parts) >= 2 for base in roots),
+            f"the worktree must be a folder at least two levels under {' or '.join(map(str, roots))}")
 
 
-def open_worktree(path, root):
+def open_worktree(path, root=None):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         real = Path(os.readlink(f"/proc/self/fd/{fd}"))
@@ -922,7 +923,7 @@ def run(args):
         warn_about_engine()
     if args.command == "ls":
         return list_sandboxes()
-    worktree_fd, worktree = open_worktree(find_worktree(Path(args.directory).resolve()), worktrees_root())
+    worktree_fd, worktree = open_worktree(find_worktree(Path(args.directory).resolve()))
     try:
         return run_command(args, Sandbox(worktree, load_config(worktree_fd), worktree_fd))
     finally:
