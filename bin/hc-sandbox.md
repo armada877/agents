@@ -201,7 +201,8 @@ label and an `hcsb-` name.
 ### The worktree
 
 The worktree must be a folder at least two levels under
-`~/.herdr/worktrees`. The wrapper finds the home folder in the user database,
+`~/Work/.worktrees`. During the move, it also accepts `~/.herdr/worktrees`.
+The wrapper finds the home folder in the user database,
 not in `HOME`. It opens the worktree one time, and checks the real path of
 that open folder. Later steps use only this open folder. It reads the config
 file and the Containerfile without following links. It creates `.hc-sandbox`,
@@ -259,7 +260,7 @@ bin/test-hc-sandbox
 ```
 
 Run the end-to-end and escape tests. They need the engine and the internet.
-They make temporary worktrees in `~/.herdr/worktrees/hc-sandbox-test`:
+They make temporary worktrees in `~/Work/.worktrees/hc-sandbox-test`:
 
 ```sh
 HC_SANDBOX_E2E=1 bin/test-hc-sandbox

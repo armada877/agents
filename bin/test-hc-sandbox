@@ -106,11 +106,11 @@ class ConfigTests(unittest.TestCase):
 
 
 class WorktreeTests(unittest.TestCase):
-    root = Path("/home/user/.herdr/worktrees")
+    root = Path("/home/user/Work/.worktrees")
 
     def test_only_folders_under_the_worktrees_root(self):
         for path in ("/home/user", "/home/user/.ssh", "/home/user/.config/hey", "/run/user/1000",
-                     "/home/user/.herdr/worktrees", "/home/user/.herdr/worktrees/repo", "/"):
+                     "/home/user/Work/.worktrees", "/home/user/Work/.worktrees/repo", "/"):
             with self.subTest(path=path), self.assertRaises(module.SandboxError):
                 module.check_worktree(Path(path), self.root)
 
@@ -125,6 +125,40 @@ class WorktreeTests(unittest.TestCase):
     def test_root_ignores_the_home_variable(self):
         with unittest.mock.patch.dict(os.environ, {"HOME": "/home/user/.ssh"}):
             self.assertNotIn(".ssh", str(module.worktrees_root()))
+
+    def test_new_root_is_the_default(self):
+        with unittest.mock.patch.object(module, "home_dir", return_value=Path("/home/user")):
+            self.assertEqual(module.worktrees_root(), self.root)
+
+    def test_both_roots_are_allowed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            with unittest.mock.patch.object(module, "home_dir", return_value=home):
+                for root in (home / "Work" / ".worktrees", home / ".herdr" / "worktrees"):
+                    with self.subTest(root=root):
+                        worktree = root / "repo" / "topic"
+                        worktree.mkdir(parents=True)
+                        (worktree / module.CONFIG_FILE).write_text('name = "app"\n')
+                        (worktree / "Containerfile").write_text("FROM scratch\n")
+                        with unittest.mock.patch.object(module, "run_command", return_value=0) as run:
+                            self.assertEqual(module.main(["-C", str(worktree), "build"]), 0)
+                        self.assertEqual(run.call_args.args[1].worktree, worktree)
+                        for path in (root, root / "repo", root.with_name(root.name + "-other") / "repo" / "topic"):
+                            with self.subTest(path=path), self.assertRaises(module.SandboxError):
+                                module.check_worktree(path)
+
+    def test_both_roots_refuse_links_to_outside(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            outside = home / "outside" / "topic"
+            outside.mkdir(parents=True)
+            with unittest.mock.patch.object(module, "home_dir", return_value=home):
+                for root in (home / "Work" / ".worktrees", home / ".herdr" / "worktrees"):
+                    with self.subTest(root=root):
+                        root.mkdir(parents=True)
+                        (root / "repo").symlink_to(outside.parent)
+                        with self.assertRaises(module.SandboxError):
+                            module.open_worktree(root / "repo" / "topic")
 
 
 class CommandTests(unittest.TestCase):
