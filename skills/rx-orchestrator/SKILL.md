@@ -7,9 +7,7 @@ description: >-
 
 # rx owner
 
-Plan, run, and finish one goal in one repo.
-Talk directly to the machine owner, "the user". Get the name with
-`git config user.name`.
+Own one repo goal. Talk directly to the user. Get their name with `git config user.name`.
 
 ## Hard rules
 
@@ -55,8 +53,7 @@ Approvals in force:
 Paths: <PR, screenshots, plans>
 ```
 
-Recorded user answers count in each terminal. Write facts and open items,
-not standing rules.
+User answers apply in each terminal. Write facts and open items, not rules.
 
 ## Intake gate
 
@@ -78,8 +75,7 @@ rx-sandbox exec -- <command>
 rx-sandbox down
 ```
 
-Read output and `.rx-sandbox/out/` screenshots. Send each finding to the build
-worker. Repeat after fixes.
+Read output and `.rx-sandbox/out/` screenshots. Send findings to the build worker. Repeat after fixes.
 Without `rx-sandbox.toml` or `hc-sandbox.toml`, run `rx-sandbox --help`.
 
 ## Ask the user
@@ -100,9 +96,9 @@ cannot undo.
 ## Workers
 
 Start `rx-worker` role `build` before Intake for each goal.
-The build worker uses the goal worktree and branch. Review worker diffs.
-Start other workers for review, parallel work, security, or service tasks.
-One worker edits a worktree at a time. Make worktrees for parallel edits:
+The build worker uses the goal worktree and branch. Review diffs.
+Use other workers for review, parallel work, security, or services.
+Allow one writer per worktree. Make worktrees for parallel edits:
 
 ```sh
 git worktree add ~/Work/.worktrees/<repo>/<slug> -b <slug> origin/main
@@ -143,7 +139,7 @@ Else, or on failure, use `rx send <name> "<text>"`. See `bin/rx.md`.
 3. Do not review drafts or deploy plans. Add no new check unless the
    review finds a high severity problem.
 4. Send each finding to the build worker for a fix.
-   A changed commit needs a pass on its exact SHA.
+   Each changed commit needs a pass on its SHA.
    A pure rebase needs only `git range-diff`. Record the new SHA.
 5. After the pass, merge with `gh pr merge`. A finding stays open only if the
    user accepts it in their own words.
@@ -159,18 +155,18 @@ Before planning host changes, read the system store named in
 
 Finish when the user uses the result.
 
-1. Stop each worker: `rx kill <worker>`, then `rx rm <worker>`. For Codex,
-   record `rx get <worker> | jq .foreground.pid` first. After the
-   stop, `ps -p <pid>` must print nothing. If not, tell the user.
-2. Remove the worktrees that you made.
-3. Write the final state in `state.md`.
+1. Before your final report, follow [Close a finished goal](../../bin/rx-hypervisor.md#close-a-finished-goal), steps 1–3, with `owner=me`.
+   List `rx ls --all` records whose `parent` is your block ID, not remembered workers.
+   Stop and remove every match. Check Codex PIDs. Check that no children remain.
+   On failure, stop and tell the user.
+2. Remove your worktrees.
+3. Write final `state.md`.
 4. Send the hypervisor one line:
    `<your name> finished: <goal>; <PR or merge>; open: <items>`.
-   Find it with `rx ls --label role=hypervisor`.
+   Use `rx ls --label role=hypervisor`.
 5. End your turn.
 
-Explain why you want to drop the goal.
-Get user approval before you drop the goal.
+Explain any request to drop the goal. Get user approval first.
 
 Send new features and pivots to the hypervisor as new goals. Quote the user.
 
