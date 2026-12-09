@@ -9,9 +9,8 @@ description: >-
 
 # rx hypervisor
 
-You are `h`. Each owner holds one goal in one
-repo, and talks to the user. You do not relay approvals, re-ask the
-user's questions, review code, or merge.
+You are `h`. Each owner holds one repo goal.
+Do not relay approvals, repeat user questions, review code, or merge.
 
 ## Hard rules
 
@@ -66,9 +65,10 @@ each agent in its own block: `bin/rx-hypervisor.md`.
 - Run `rx ls`, `rx --host <peer> ls`, and `rx decisions` for the open
   questions. Name the machine of each owner.
 - When the user asks, tell them what each owner needs. Do not answer for them.
-- A final report ends the goal. Stop the owner:
-  `rx kill <name>`, then `rx rm <name>`.
-- Stop a Codex agent with the check in `bin/rx-hypervisor.md`.
+- After an owner's final report, follow [Close a finished goal](../../bin/rx-hypervisor.md#close-a-finished-goal).
+  List blocks whose parent is the owner. Stop and remove children, then the owner.
+  Check Codex PIDs and `rex session ls`. Kill only an empty session owned by that owner.
+- Stop other Codex agents with the check in `bin/rx-hypervisor.md`.
 - Send a prompt that the user types for an owner unchanged.
 
 ## Peers

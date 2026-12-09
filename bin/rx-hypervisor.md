@@ -47,7 +47,128 @@ worker links stay. `[test: rx read on a restarted owner, 2026-12-07]`
 ## Stop a Codex agent
 
 Before the stop, record `rx get <name> | jq .foreground.pid`. After the stop,
-`ps -p <pid>` must print nothing. If not, tell the user.
+`ps -p <pid> -o pid=` must print nothing. If not, tell the user.
+
+## Close a finished goal
+
+Use Bash on the owner's machine. Paste the needed blocks into one command, not separate tool calls.
+After the final report, h puts this line before steps 1–5. Replace the name first.
+
+```sh
+owner='o-<topic>'
+```
+
+Before the final report, the owner puts this line before steps 1–3.
+
+```sh
+owner=me
+```
+Stop if any command fails. Do not start more workers during cleanup.
+These steps cover direct children only. Workers of workers need separate cleanup before these steps.
+
+1. Save the owner and session IDs and whether the owner created its session.
+   Check the saved rx record because `rx get` does not show `own_session`.
+
+   ```sh
+   set -euo pipefail
+   : "${owner:?Set owner before step 1}"
+   owner_record=$(rx get "$owner")
+   owner_id=$(jq -er '.block_id' <<< "$owner_record")
+   owner_session=$(jq -er '.session_id' <<< "$owner_record")
+   rx_state_home=${XDG_STATE_HOME:-$HOME/.local/state}
+   [[ "$rx_state_home" == /* ]] || rx_state_home=$HOME/.local/state
+   owner_owns_session=$(jq -r --arg owner "$owner_id" --arg session "$owner_session" \
+     'if .block_id == $owner and .session_id == $session then .own_session == true
+      else error("Owner record changed") end' \
+     "$rx_state_home/hc/rx/agents/${owner_id#block:}.json")
+   ```
+
+2. Define the stop command. Save the PID before each stop.
+   Check every saved PID, including Codex. Wait up to five seconds for exit.
+   If a PID remains, keep its record and tell the user.
+   Do not send a signal to an unchecked PID.
+
+   ```sh
+   stop_and_remove() {
+     local target=$1 record pid attempt
+     record=$(rx get "$target") || return 1
+     pid=$(jq -r '.foreground.pid // empty' <<< "$record") || return 1
+     if jq -e '[.status.app, .status.effective_app, .foreground.name] |
+         any(. == "codex")' <<< "$record" >/dev/null && [[ -z "$pid" ]]; then
+       printf 'No Codex PID for %s; stop and tell the user.\n' "$target" >&2
+       return 1
+     fi
+     rx kill "$target" || return 1
+     if [[ -n "$pid" ]]; then
+       for attempt in {1..5}; do
+         if ! ps -p "$pid" -o pid= >/dev/null; then
+           break
+         fi
+         sleep 1
+       done
+       if ps -p "$pid" -o pid= >/dev/null; then
+         printf 'PID %s remains; stop and tell the user.\n' "$pid" >&2
+         return 1
+       fi
+     fi
+     rx rm "$target"
+   }
+   ```
+
+3. List children by parent ID, including finished records. Do not use names from memory.
+   Stop and remove every match. Then check that no child records remain.
+
+   ```sh
+   records=$(rx ls --all)
+   children=$(jq -r --arg parent "$owner_id" \
+     '.terminals[] | select(.parent == $parent) | .block_id' <<< "$records")
+   jq --arg parent "$owner_id" \
+     '[.terminals[] | select(.parent == $parent) | {name, block_id, state}]' <<< "$records"
+   while IFS= read -r child; do
+     [[ -z "$child" ]] || stop_and_remove "$child"
+   done <<< "$children"
+   rx ls --all | jq -e --arg parent "$owner_id" \
+     '[.terminals[] | select(.parent == $parent)] | length == 0'
+   ```
+
+### h only
+
+4. Refuse to stop yourself. Then stop and remove the owner.
+
+   ```sh
+   caller_id=$(rx get me | jq -er '.block_id')
+   if [[ "$owner_id" == "$caller_id" ]]; then
+     printf 'Cannot stop yourself; stop and tell the user.\n' >&2
+     exit 1
+   fi
+   stop_and_remove "$owner_id"
+   rx ls --all | jq -e --arg owner "$owner_id" \
+     '[.terminals[] | select(.block_id == $owner or .parent == $owner)] | length == 0'
+   ```
+
+5. If the owner did not create its session, keep the session and tell the user.
+   Otherwise, kill the saved session only if it remains and holds no blocks.
+   If blocks remain, print them, stop, and tell the user. Check again before you mark the goal closed.
+
+   ```sh
+   if [[ "$owner_owns_session" != true ]]; then
+     printf 'Session %s is not owned by this owner; keep it and tell the user.\n' "$owner_session" >&2
+     exit 1
+   fi
+   sessions=$(rex session ls --json)
+   if jq -e --arg session "$owner_session" \
+       'any(.sessions[]; .session_id == $session)' <<< "$sessions" >/dev/null; then
+     blocks=$(rex block ls -s "$owner_session" --json)
+     if ! jq -e '.blocks | type == "array" and length == 0' <<< "$blocks" >/dev/null; then
+       printf '%s\n' "$blocks"
+       printf 'Session still holds blocks; stop and tell the user.\n' >&2
+       exit 1
+     fi
+     rex session kill "$owner_session"
+   fi
+   rex session ls --json | jq -e --arg session "$owner_session" \
+     '[.sessions[] | select(.session_id == $session)] | length == 0'
+   ```
 
 ## New project repo
 
