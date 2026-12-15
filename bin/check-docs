@@ -47,8 +47,20 @@ def read_now(path):
     return (ROOT / path).read_text()
 
 
+def explicit_only(text):
+    frontmatter = re.match(r"\A---[ \t]*\r?\n(.*?)^---[ \t]*\r?$", text, re.MULTILINE | re.DOTALL)
+    return bool(frontmatter and re.search(
+        r"^disable-model-invocation:[ \t]*true[ \t]*(?:#.*)?\r?$", frontmatter[1], re.MULTILINE))
+
+
 def total_words(paths, read):
-    return sum(words(read(path)) for path in counted_files(paths))
+    total = 0
+    for path in counted_files(paths):
+        text = read(path)
+        if path.endswith("/SKILL.md") and explicit_only(text):
+            continue
+        total += words(text)
+    return total
 
 
 def word_errors(paths):
