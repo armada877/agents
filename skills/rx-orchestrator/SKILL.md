@@ -111,7 +111,7 @@ rx run --name w-<slug> --cwd <worktree> --label role=worker --label rank=4 \
 ```
 
 - Claude: `claude --model sonnet`. Codex:
-  `codex -m <model> --add-dir <report folder>`. pi: `pi --skill <skill dir>`.
+  `rx-codex -m <model> --add-dir <report folder>`. pi: `pi --skill <skill dir>`.
 - Optional `~/.config/herdr/roles.toml` can set the worker's `kind` and `model`.
   The user's direct words override it.
 - The first prompt lists skill, worker, role, owner, worktree, task,
