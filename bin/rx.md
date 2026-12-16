@@ -33,6 +33,9 @@ rx read <t> [--lines N]
 rx send <t> "<text>"
 rx keys <t> down enter
 rx wait <t> [--output X] [--timeout S]
+rx restart <t> [--timeout S] [--dry-run] [--force]
+rx restart <t> --cancel
+rx restart --idle [--timeout S] [--dry-run] [--force]
 rx wait --children any|all [--timeout S]
 rx label <t> decision="<one line>" decision-kind=approval
 rx kill <t>; rx rm <t>
@@ -128,6 +131,121 @@ It wraps the text in a tag: `<rx from="o-topic">text</rx>`. A message to
 your own child also has `reach="rx send <you> when done or stuck"`. A
 sender with no rx name uses its block ID. `--raw` sends the text without a
 tag.
+
+## Restart
+
+`rx restart NAME` waits for two safe checks and saves a plan under the registry lock.
+It releases the lock, waits at least one second, then locks and checks again before `/exit`.
+A safe check needs OSC status `idle` or `done`, an empty input box, and no open decision or prompt.
+The Claude session file must also report `status=idle`.
+Session status `busy` or `shell` prevents restart, even when the input prompt looks ready.
+Claude can be the pane program or run inside an interactive `bash`, `sh`, `zsh`, or `dash`.
+For a shell, Rex must confirm its process ancestry.
+Claude must be a direct child of the pane shell. Nested shells are refused before `/exit`.
+The helper refuses shell scripts and `-c` commands because their next input can belong to another command. `[test: bin/test-rx]`
+
+The default timeout is 600 seconds for each target, including exit and startup.
+A timeout returns exit 124.
+`--force` permits `role=hypervisor`. It never bypasses safe checks or the watcher guard.
+`--dry-run` prints the plan without sending input.
+`rx restart --idle` checks each live target separately and continues after a target error.
+It reports hypervisors as skipped unless you use `--force`.
+It exits 1 if any target fails. `[test: bin/test-rx]`
+
+The helper reads the exact Claude session ID before it sends `/exit`.
+For a direct program, it waits for the old PID and pane to exit.
+It then starts a candidate with `claude --resume ID`.
+It uses the session project directory from the session file.
+The foreground directory can belong to a tool or subdirectory and cannot select the resume project.
+Rex uses its login environment, so PATH selects the current mise version.
+The command uses `env -u CLAUDE_CODE_CHILD_SESSION` so Claude can save its transcript. `[test: bin/test-rx]`
+
+Shell restart supports Bash and Zsh with line editing.
+It refuses `--noediting`, shells without a supported editor, and missing bracketed paste before `/exit`.
+For a shell, the helper waits for the old Claude PID to exit and the original shell to return.
+It checks terminal input modes, bracketed paste, the primary screen, and a visible shell prompt.
+If these checks fail, it sends no resume text or keys.
+It sends Ctrl-E, then Ctrl-U, to clear the full input line before the paste.
+It clears the shell command cache, enters the session project directory, and types the exact resume command.
+It unsets `CLAUDE_CODE_CHILD_SESSION` for that command.
+The block, shell, window, and child links stay in place.
+No new pane starts, and the helper never closes the shell during cancellation or failed resume.
+The shell uses its existing PATH, which can still name an older Claude version.
+Clearing the command cache does not replace that PATH with a new login environment.
+Only variables already in the shell return; variables set for the first Claude command alone are not copied. `[test: bin/test-rx]`
+
+The old record and child links stay in place until the candidate reports the same Claude session ID.
+The helper then keeps the name, labels, parent, notification setting, and Rex session ownership.
+It changes each child record to use the new block as its parent.
+The replacement keeps the window label and starts with `fresh=True`.
+The fresh period can delay waits and later restarts for up to 90 seconds.
+Sends also wait while startup has no status.
+A status of `working`, `done`, `blocked`, or `error` ends that grace period earlier.
+The output lists both block IDs and both PIDs.
+Names and old block IDs follow committed replacements, including messages queued before restart. `[test: bin/test-rx]`
+
+On Linux, the helper reads the original command before exit.
+It keeps `--agent`, `--brief`, `--disable-slash-commands`, and clear `--add-dir` arguments.
+It does not repeat a startup `--model` value that can replace a later model change.
+It refuses `--permission-mode`, `--dangerously-skip-permissions`, and `--effort`.
+The helper cannot verify exact permission or effort preservation for those launch options.
+It removes old resume and session selectors and supplies the exact session ID.
+It refuses an unreadable command or any launch option that it cannot preserve safely.
+This includes tool limits, settings text, MCP config options, and ambiguous `--add-dir` argument groups.
+Put the original prompt before `--add-dir`, or separate it with `--`, to keep directory arguments clear.
+It never silently drops an unknown access or security option. `[test: bin/test-rx]`
+
+Permission modes changed during a session can still differ after resume.
+`bypassPermissions` does not return automatically, and manual mode can follow `permissions.defaultMode` from settings.
+See [Claude Code session docs](https://code.claude.com/docs/en/sessions#permission-mode-on-resume).
+
+After merge, let old `rx send --detach` processes end before the first restart.
+Those processes keep old code and cannot follow replacement records.
+
+Restart needs a watcher from this version, or no watcher.
+It refuses an older or unknown watcher before it sends input.
+Stop the older watcher process after you verify its PID and command.
+Start the new watcher detached:
+
+```sh
+nohup rx watch >> "${XDG_STATE_HOME:-$HOME/.local/state}/hc/rx/watch.log" 2>&1 < /dev/null &
+```
+
+The helper checks protocol 3 and watcher lock ownership through Linux `/proc` files.
+If it cannot check an active watcher, it refuses the restart.
+Without a watcher, the helper holds its lock during restart.
+It starts a watcher after it releases that lock, unless `RX_NO_WATCH=1`. `[test: bin/test-rx]`
+
+All rx senders wait while the saved plan exists. `--force` does not bypass the plan.
+A failed candidate leaves the old record and children intact for a retry.
+Read the failure, then retry `rx restart NAME` to use the saved session ID.
+If a shell resume returns to the verified prompt without starting Claude, the helper clears the attempt flag.
+The next retry types the command again. It does not repeat a command while a new Claude process is running.
+Shell errors include `resume_command` for manual recovery only after the old Claude PID ends.
+A live old process loses its plan after a failed attempt.
+If the helper dies, watching or sending clears its expired plan while the old process still lives.
+This restores normal watching and lets a retry make new safe checks. `[test: bin/test-rx]`
+
+Use `rx restart NAME --cancel` to remove a saved plan and close its unfinished candidate.
+Shell cancellation leaves the shell open.
+It prints `resume_command` only after the old Claude PID ends.
+Wait for its prompt before using that command manually.
+After failure or cancellation, ordinary messages stay blocked while Claude is absent.
+Use `rx send --raw --force NAME COMMAND` for deliberate recovery after you confirm the shell prompt.
+This command cancels a failed shell plan before it sends the text.
+An active restart still blocks all sends.
+A successful restart removes the temporary input guard. `[test: bin/test-rx]`
+Cancellation restores normal exit and orphan handling.
+If the old parent has exited, normal orphan handling can close its children.
+`rx kill`, `rx rm`, and orphan cleanup also cancel plans, so a later retry cannot revive an ended agent.
+When children still refer to a removed record, `rx rm` keeps a finished record for orphan cleanup. `[test: bin/test-rx]`
+
+Wait commands report an active plan as `restarting`, including when its old pane has exited.
+They follow the final block and do not report that transition as a child exit. `[test: bin/test-rx]`
+
+The helper skips Codex and other apps.
+`codex resume --last` selects the newest session for the directory, which can belong to another pane.
+It does not bind the resume command to the target pane's session. `[help: codex resume]`
 
 ## Wait
 

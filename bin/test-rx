@@ -28,7 +28,7 @@ REPLACEMENT = "block:00000000-0000-0000-0000-00000000000d"
 
 def seen(state_name=None, exists=True, last_exit=None, app="probe", pid=None):
     status = {"state": state_name, "app": app, "owner": {"pid": pid}} if state_name else None
-    return {"exists": exists, "status": status, "last_exit": last_exit, "foreground": {"pid": pid}}
+    return {"exists": exists, "status": status, "last_exit": last_exit, "foreground": {"pid": pid}, "child": {"pid": pid}}
 
 
 def record(block_id, name, **fields):
@@ -158,7 +158,7 @@ class SendTests(Base):
         deliver.assert_called_once_with(self.child, "task")
 
     def test_waits_for_draft(self):
-        screens = iter(["❯ draft", "❯ draft", "❯ ", "❯ "])
+        screens = iter(["❯ draft", "❯ draft", "❯ ", "❯ ", "❯ "])
         with (patch.object(rx, "observe", return_value=seen("idle")),
               patch.object(rx, "capture", side_effect=lambda _: next(screens)),
               patch.object(rx, "deliver") as deliver):
@@ -184,7 +184,7 @@ class SendTests(Base):
 
     def test_wait_blocked_does_not_paste_into_a_draft(self):
         states = iter([seen("blocked")] + [seen("idle")] * 6)
-        screens = iter(["❯ draft", "❯ draft", "❯ ", "❯ "])
+        screens = iter(["❯ draft", "❯ draft", "❯ ", "❯ ", "❯ "])
         with (patch.object(rx, "observe", side_effect=lambda _: next(states)),
               patch.object(rx, "capture", side_effect=lambda _: next(screens)),
               patch.object(rx, "deliver") as deliver):
@@ -398,6 +398,1062 @@ class RunTests(Base):
                 rx.command_run(self.run_args(name=name))
 
 
+class RestartTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.marker = str(Path(os.environ["XDG_STATE_HOME"]) / "restart")
+        self.child = record(CHILD, "w-a", parent=PARENT, labels={"role": "worker"}, notify=False)
+        self.save(self.child)
+        session = patch.object(rx, "claude_session", return_value={"sessionId": "session-keep", "status": "idle", "cwd": "/tmp/scratch 'quoted'"})
+        session.start()
+        self.addCleanup(session.stop)
+        flags = patch.object(rx, "claude_flags", return_value=[])
+        flags.start()
+        self.addCleanup(flags.stop)
+
+    def args(self, *options):
+        return rx.parser().parse_args(["restart", "w-a", *options])
+
+    def observation(self, state_name="idle", pid=42, **fields):
+        value = seen(state_name, app="claude-code", pid=pid)
+        value["foreground"].update(name="claude", cwd="/tmp/scratch 'quoted'")
+        value["status"].update(fields)
+        return value
+
+    def test_dry_run_preserves_record_and_sends_nothing(self):
+        before = state.read_record(CHILD)
+        with patch.object(rx, "observe", return_value=self.observation()), \
+                patch.object(rx, "capture", return_value="❯ "), patch.object(rx, "deliver") as deliver:
+            result = rx.restart_one(self.child, self.args("--dry-run"))
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(result["command"], ["claude", "--resume", "session-keep"])
+        self.assertEqual(state.read_record(CHILD), before)
+        self.assertFalse(Path(self.marker).exists())
+        deliver.assert_not_called()
+
+    def test_force_does_not_bypass_busy_or_prompts(self):
+        for state_name, fields, labels, screen in (
+                ("working", {}, {}, "❯ "), ("blocked", {}, {}, "❯ "),
+                ("idle", {"kind": "permission"}, {}, "❯ "),
+                ("done", {"kind": "question"}, {}, "❯ "),
+                ("idle", {}, {"decision": "approve?"}, "❯ "),
+                ("idle", {}, {}, "❯ user draft"), ("error", {}, {}, "❯ ")):
+            with self.subTest(state_name=state_name, fields=fields, labels=labels, screen=screen):
+                self.child["labels"] = labels
+                self.save(self.child)
+                with patch.object(rx, "observe", return_value=self.observation(state_name, **fields)), \
+                        patch.object(rx, "capture", return_value=screen), patch.object(rx, "deliver") as deliver, \
+                        patch.object(rx.time, "monotonic", side_effect=[0, 2]):
+                    args = self.args("--force", "--timeout", "1")
+                    with self.assertRaises(rx.RxError) as caught:
+                        rx.restart_one(self.child, args)
+                self.assertEqual(caught.exception.kind, "timeout")
+                deliver.assert_not_called()
+
+    def test_hypervisor_needs_force(self):
+        self.child["labels"] = {"role": "hypervisor"}
+        self.save(self.child)
+        with patch.object(rx, "observe") as observe:
+            with self.assertRaises(rx.RxError) as caught:
+                rx.restart_one(self.child, self.args())
+        self.assertEqual(caught.exception.kind, "blocked")
+        observe.assert_not_called()
+
+    def test_codex_is_skipped_without_input(self):
+        observation = self.observation()
+        observation["status"]["app"] = "codex"
+        with patch.object(rx, "observe", return_value=observation), patch.object(rx, "deliver") as deliver:
+            self.assertIn("skipped", rx.restart_one(self.child, self.args()))
+        deliver.assert_not_called()
+
+    def test_direct_pane_replacement_keeps_identity_and_children(self):
+        self.child.update(outlive_parent=True, own_session=True)
+        self.save(self.child)
+        self.save(record(OTHER, "child", parent=CHILD))
+        old = self.observation()
+        exited = seen(exists=False)
+        new = self.observation(pid=43)
+        with patch.object(rx, "observe", side_effect=[old, old, old, exited, new]), \
+                patch.object(rx, "capture", return_value="❯ "), patch.object(rx, "deliver") as deliver, \
+                patch.object(rx.os, "kill", side_effect=ProcessLookupError()), \
+                patch.object(rx, "rex_json", return_value={"block_ids": [REPLACEMENT], "window_id": "window:new"}) as create, \
+                patch.object(rx, "api"):
+            result = rx.restart_one(self.child, self.args())
+        self.assertEqual((result["old_pid"], result["new_pid"]), (42, 43))
+        self.assertEqual((result["old_block_id"], result["new_block_id"]), (CHILD, REPLACEMENT))
+        self.assertEqual(deliver.call_count, 1)
+        self.assertEqual(deliver.call_args.args[1], "/exit")
+        command = create.call_args.args
+        self.assertEqual(command[-3:], ("claude", "--resume", "session-keep"))
+        self.assertIn(f"RX_PARENT={PARENT}", command)
+        self.assertIn("RX_NAME=w-a", command)
+        replacement = state.read_record(REPLACEMENT)
+        for key in ("name", "parent", "labels", "notify", "outlive_parent", "own_session"):
+            self.assertEqual(replacement.get(key), self.child.get(key))
+        self.assertEqual(replacement["cwd"], "/tmp/scratch 'quoted'")
+        self.assertEqual(state.read_record(OTHER)["parent"], REPLACEMENT)
+        self.assertEqual(state.read_record(CHILD)["state"], "finished")
+        self.assertEqual(state.read_record(CHILD)["replacement_block_id"], REPLACEMENT)
+
+    def test_exit_timeout_clears_plan_when_old_process_lives(self):
+        self.save(record(OTHER, "child", parent=CHILD))
+        old = self.observation()
+        with patch.object(rx, "observe", return_value=old), patch.object(rx, "capture", return_value="❯ "), \
+                patch.object(rx, "deliver") as deliver, patch.object(rx.os, "kill"), \
+                patch.object(rx.time, "monotonic", side_effect=[0, 0, 0, 0, 2]), patch.object(rx, "rex_json") as create:
+            with self.assertRaises(rx.RxError) as caught:
+                rx.restart_one(self.child, self.args("--timeout", "1"))
+        self.assertEqual(caught.exception.kind, "timeout")
+        self.assertEqual(deliver.call_count, 1)
+        self.assertEqual(deliver.call_args.args[1], "/exit")
+        create.assert_not_called()
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+        self.assertFalse(rx.orphaned(state.read_record(OTHER)))
+
+    def test_recovery_starts_saved_session_without_another_exit(self):
+        plan = {"id": "recovery", "name": "w-a", "old_pid": 42, "old_block_id": CHILD, "claude_session_id": "saved",
+                "cwd": "/tmp", "command": ["claude", "--resume", "saved"]}
+        self.child["restart_plan"] = plan
+        self.save(self.child)
+        with patch.object(rx, "observe", side_effect=[seen(exists=False), self.observation(pid=43)]), \
+                patch.object(rx.os, "kill", side_effect=ProcessLookupError()), patch.object(rx, "deliver") as deliver, \
+                patch.object(rx, "rex_json", return_value={"block_ids": [REPLACEMENT]}), \
+                patch.object(rx, "claude_session", return_value={"sessionId": "saved"}):
+            result = rx.restart_one(self.child, self.args())
+        deliver.assert_not_called()
+        self.assertEqual(result["claude_session_id"], "saved")
+
+    def test_wrong_resumed_session_is_reported(self):
+        old = self.observation()
+        session = lambda pid: {"sessionId": "session-keep" if pid == 42 else "other",
+                               "status": "idle", "cwd": "/tmp"}
+        with patch.object(rx, "observe", side_effect=[old, old, old, seen(exists=False), self.observation(pid=43)]), \
+                patch.object(rx, "capture", return_value="❯ "), patch.object(rx, "deliver") as deliver, \
+                patch.object(rx.os, "kill", side_effect=ProcessLookupError()), \
+                patch.object(rx, "rex_json", return_value={"block_ids": [REPLACEMENT]}), \
+                patch.object(rx, "rex", return_value=SimpleNamespace(returncode=0, stdout="{}")), \
+                patch.object(rx, "claude_session", side_effect=session):
+            with self.assertRaises(rx.RxError) as caught:
+                rx.restart_one(self.child, self.args())
+        self.assertEqual(caught.exception.kind, "blocked")
+        self.assertIn("different", str(caught.exception))
+        self.assertEqual(deliver.call_count, 1)
+        self.assertEqual(deliver.call_args.args[1], "/exit")
+
+    def test_missing_session_file_never_exits(self):
+        with patch.object(rx, "observe", return_value=self.observation()), \
+                patch.object(rx, "capture", return_value="❯ "), patch.object(rx, "deliver") as deliver, \
+                patch.object(rx, "claude_session", side_effect=rx.RxError("not_found", "missing")):
+            with self.assertRaises(rx.RxError):
+                rx.restart_one(self.child, self.args())
+        deliver.assert_not_called()
+
+    def test_missing_pid_never_sends_input(self):
+        with patch.object(rx, "observe", return_value=self.observation(pid=None)), \
+                patch.object(rx, "deliver") as deliver, patch.object(rx.time, "monotonic", side_effect=[0, 2]):
+            with self.assertRaises(rx.RxError) as caught:
+                rx.restart_one(self.child, self.args("--timeout", "1"))
+        self.assertEqual(caught.exception.kind, "timeout")
+        deliver.assert_not_called()
+
+    def test_stale_child_snapshot_uses_new_parent(self):
+        self.save(record(PARENT, "old", state="finished"), record(REPLACEMENT, "new"))
+        stale = record(OTHER, "child", parent=PARENT)
+        self.save({**stale, "parent": REPLACEMENT})
+        self.assertFalse(rx.orphaned(stale))
+        rx.watch_record(stale, seen("idle"))
+        self.assertEqual(state.read_record(OTHER)["parent"], REPLACEMENT)
+
+    def test_idle_selects_only_safe_targets(self):
+        self.save(record(OTHER, "w-b"), record(PARENT, "o-a"))
+        with patch.object(rx, "observe", side_effect=lambda item: self.observation(
+                "idle" if item["block_id"] == CHILD else "blocked")), \
+                patch.object(rx, "capture", return_value="❯ "), \
+                patch.object(rx, "restart_one", return_value={"dry_run": True}) as restart, \
+                patch.object(sys, "stdout", StringIO()):
+            rx.command_restart(rx.parser().parse_args(["restart", "--idle", "--dry-run"]))
+        self.assertEqual(restart.call_count, 1)
+        self.assertEqual(restart.call_args.args[0]["block_id"], CHILD)
+
+    def test_old_watcher_refuses_before_any_target_input(self):
+        folder = state.state_home() / "rx"
+        folder.mkdir(parents=True, exist_ok=True)
+        with (folder / "watch.lock").open("a") as held:
+            rx.fcntl.flock(held, rx.fcntl.LOCK_EX | rx.fcntl.LOCK_NB)
+            with patch.object(rx, "deliver") as deliver, patch.object(rx, "observe") as observe:
+                with self.assertRaises(rx.RxError) as caught:
+                    rx.restart_one(self.child, self.args("--force"))
+        self.assertEqual(caught.exception.kind, "blocked")
+        self.assertIn("older or unknown rx watcher", str(caught.exception))
+        deliver.assert_not_called()
+        observe.assert_not_called()
+
+    def test_current_watcher_protocol_and_lock_owner_must_match(self):
+        folder = state.state_home() / "rx"
+        folder.mkdir(parents=True, exist_ok=True)
+        with (folder / "watch.lock").open("a") as held:
+            rx.fcntl.flock(held, rx.fcntl.LOCK_EX | rx.fcntl.LOCK_NB)
+            (folder / "watch-version.json").write_text(json.dumps({"pid": os.getpid(), "restart_protocol": rx.RESTART_PROTOCOL}))
+            if Path("/proc/self/fdinfo").exists():
+                self.assertEqual(rx.watcher_lock_pid(folder / "watch.lock", os.getpid()), os.getpid())
+            with patch.object(rx, "watcher_lock_pid", return_value=os.getpid()):
+                with rx.restart_watcher_guard():
+                    pass
+            with patch.object(rx, "watcher_lock_pid", return_value=os.getpid() + 1):
+                with self.assertRaises(rx.RxError):
+                    with rx.restart_watcher_guard():
+                        self.fail("stale watcher metadata was accepted")
+
+    def test_no_watcher_guard_keeps_the_lock_during_restart(self):
+        with rx.restart_watcher_guard():
+            with (state.state_home() / "rx/watch.lock").open("a") as competitor:
+                with self.assertRaises(OSError):
+                    rx.fcntl.flock(competitor, rx.fcntl.LOCK_EX | rx.fcntl.LOCK_NB)
+        with (state.state_home() / "rx/watch.lock").open("a") as competitor:
+            rx.fcntl.flock(competitor, rx.fcntl.LOCK_EX | rx.fcntl.LOCK_NB)
+
+    def test_target_and_timeout_validation(self):
+        for options in ([], ["w-a", "--idle"], ["w-a", "--timeout", "0"]):
+            with self.subTest(options=options), self.assertRaises(rx.RxError):
+                rx.command_restart(rx.parser().parse_args(["restart", *options]))
+
+
+class RestartReviewTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.home = Path(os.environ["XDG_STATE_HOME"]) / "user"
+        self.project = str(self.home / "project")
+        (self.home / ".claude/sessions").mkdir(parents=True)
+        home = patch.object(Path, "home", return_value=self.home)
+        home.start()
+        self.addCleanup(home.stop)
+        self.source = record(CHILD, "owner", parent=PARENT, cwd=self.project, notify=False)
+        self.save(self.source, record(OTHER, "child", parent=CHILD))
+        self.session(42)
+        self.session(43)
+        self.plan = {"id": "review-plan", "old_pid": 42, "old_block_id": CHILD,
+                     "claude_session_id": "exact-session", "cwd": self.project,
+                     "command": ["claude", "--resume", "exact-session"], "expires_at": rx.time.time() + 60}
+        self.closed = []
+        command = patch.object(Path, "read_bytes", return_value=b"claude\0--model\0haiku\0original prompt\0")
+        command.start()
+        self.addCleanup(command.stop)
+        capture = patch.object(rx, "capture", return_value="❯ ")
+        capture.start()
+        self.addCleanup(capture.stop)
+        rex = patch.object(rx, "rex", side_effect=self.rex)
+        rex.start()
+        self.addCleanup(rex.stop)
+        api = patch.object(rx, "api", return_value={})
+        self.api = api.start()
+        self.addCleanup(api.stop)
+        create = patch.object(rx, "rex_json", side_effect=lambda *args: (
+            {"modes": [{"name": "bracketed_paste", "set": True}]} if args[-1] == "modes"
+            else {"block_ids": [REPLACEMENT], "window_id": "window:new"}))
+        self.create = create.start()
+        self.addCleanup(create.stop)
+        watcher = patch.object(rx, "ensure_watcher")
+        self.watcher = watcher.start()
+        self.addCleanup(watcher.stop)
+
+    def rex(self, *args, **kwargs):
+        if args[:2] == ("block", "close"):
+            self.closed.append(args[-1])
+        return SimpleNamespace(returncode=0, stdout='{"blocks": [1]}')
+
+    def session(self, pid, **fields):
+        value = {"sessionId": "exact-session", "status": "idle", "cwd": self.project, **fields}
+        (self.home / ".claude/sessions" / f"{pid}.json").write_text(json.dumps(value))
+
+    def observation(self, state_name="idle", pid=42):
+        value = seen(state_name, app="claude-code", pid=pid)
+        value["foreground"].update(name="claude", cwd=self.project)
+        return value
+
+    def args(self, *options):
+        return rx.parser().parse_args(["restart", "owner", *options])
+
+    def save_plan(self, **fields):
+        self.source["restart_plan"] = {**self.plan, **fields}
+        self.save(self.source)
+        return self.source["restart_plan"]
+
+    def run_restart(self, candidate=None):
+        alive = {"old": True}
+
+        def observe(item):
+            if item["block_id"] == CHILD:
+                return self.observation() if alive["old"] else seen(exists=False)
+            return candidate if candidate is not None else self.observation(pid=43)
+
+        def exit_agent(item, text, **kwargs):
+            self.assertEqual(state.read_record(OTHER)["parent"], CHILD)
+            self.assertEqual(text, "/exit")
+            alive["old"] = False
+            return True
+
+        with patch.object(rx, "observe", side_effect=observe), patch.object(rx, "deliver", side_effect=exit_agent), \
+                patch.object(rx, "pid_alive", side_effect=lambda pid: alive["old"] if pid == 42 else True):
+            return rx.restart_one(self.source, self.args())
+
+    def test_f1_failed_launch_keeps_children_and_recovery(self):
+        with self.assertRaises(rx.RxError):
+            self.run_restart(candidate=seen(exists=False))
+        source = state.read_record(CHILD)
+        self.assertIn("restart_plan", source)
+        self.assertNotIn("replacement_block_id", source)
+        self.assertEqual(state.read_record(OTHER)["parent"], CHILD)
+        self.assertFalse(rx.orphaned(state.read_record(OTHER)))
+        rx.watch_record(source, seen(exists=False))
+        self.assertEqual(state.read_record(CHILD)["state"], "live")
+        with patch.object(rx, "observe", side_effect=lambda item: seen(exists=False) if item["block_id"] == CHILD
+                          else self.observation(pid=43)), patch.object(rx, "pid_alive", return_value=False):
+            result = rx.restart_one(source, self.args())
+        self.assertTrue(result["restarted"])
+        self.assertEqual(state.read_record(OTHER)["parent"], REPLACEMENT)
+
+    def test_f1_wrong_session_does_not_move_children(self):
+        self.session(43, sessionId="different")
+        with self.assertRaises(rx.RxError):
+            self.run_restart()
+        self.assertEqual(state.read_record(OTHER)["parent"], CHILD)
+        self.assertIn("restart_plan", state.read_record(CHILD))
+        self.assertIn(REPLACEMENT, self.closed)
+
+    def test_f2_old_ids_and_names_follow_multiple_replacements(self):
+        self.save({**self.source, "state": "finished", "replacement_block_id": OTHER},
+                  record(OTHER, "owner", state="finished", replacement_block_id=REPLACEMENT),
+                  record(REPLACEMENT, "owner"))
+        self.assertEqual(rx.resolve(CHILD)["block_id"], REPLACEMENT)
+        self.assertEqual(rx.resolve("owner")["block_id"], REPLACEMENT)
+        with patch.object(rx, "observe", return_value=self.observation()), patch.object(rx, "deliver") as deliver:
+            rx.send_when_ready(self.source, "REPORT", False, 10, 1)
+        self.assertEqual(deliver.call_args.args[0]["block_id"], REPLACEMENT)
+
+    def test_f2_forced_sender_waits_for_the_plan_then_follows_it(self):
+        self.save_plan()
+
+        def replace(_delay):
+            self.save({**self.source, "state": "finished", "restart_plan": None, "replacement_block_id": REPLACEMENT},
+                      record(REPLACEMENT, "owner"))
+
+        with patch.object(rx.time, "sleep", side_effect=replace), \
+                patch.object(rx, "observe", return_value=self.observation()), patch.object(rx, "deliver") as deliver:
+            rx.send_when_ready(self.source, "REPORT", True, 10, 1)
+        deliver.assert_called_once()
+        self.assertEqual(deliver.call_args.args[0]["block_id"], REPLACEMENT)
+
+    def test_f3_recheck_blocks_exit_after_new_work(self):
+        with patch.object(rx, "observe", return_value=self.observation("working")), patch.object(rx, "deliver") as deliver:
+            self.assertFalse(rx.arm_restart(self.source, self.plan))
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+        deliver.assert_not_called()
+
+    def test_f3_plan_blocks_notes_and_direct_input_during_recheck(self):
+        self.source["pending_notes"] = ["a new task"]
+        self.save(self.source)
+
+        def observe(item):
+            rx.flush_notes(item, {CHILD: 1})
+            self.assertFalse(rx.deliver(item, "a queued message"))
+            return self.observation()
+
+        with patch.object(rx, "observe", side_effect=observe):
+            self.assertTrue(rx.arm_restart(self.source, self.plan))
+        texts = [call.args[2]["event"]["payload"]["text"] for call in self.api.call_args_list
+                 if call.args[1] == "block.event"]
+        self.assertEqual(texts, ["/exit"])
+        self.assertEqual(state.read_record(CHILD)["pending_notes"], ["a new task"])
+
+    def test_f4_live_timeout_clears_the_plan(self):
+        self.save_plan()
+        with patch.object(rx, "wait_restart_exit", side_effect=rx.RxError("timeout", "exit dialog")), \
+                patch.object(rx, "pid_alive", return_value=True):
+            with self.assertRaises(rx.RxError):
+                rx.restart_one(self.source, self.args())
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+        self.assertEqual(state.read_record(OTHER)["parent"], CHILD)
+
+    def test_f4_expired_live_plan_returns_to_normal_watching(self):
+        self.save_plan(expires_at=0)
+        with patch.object(rx, "pid_alive", return_value=True):
+            rx.watch_record(self.source, self.observation("blocked"))
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+        self.assertEqual(state.read_record(CHILD)["last_state"], "blocked")
+
+    def test_f4_sender_expires_a_live_plan_without_a_watcher(self):
+        self.save_plan(expires_at=0)
+        with patch.object(rx, "pid_alive", return_value=True), patch.object(rx, "observe", return_value=self.observation()):
+            self.assertTrue(rx.ready(self.source)[0])
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+
+    def test_f3_active_helper_keeps_its_plan_after_the_deadline(self):
+        self.save_plan(expires_at=0, owner_pid=77)
+        with patch.object(rx, "pid_alive", return_value=True):
+            self.assertTrue(rx.restart_pending(self.source))
+        with patch.object(rx, "pid_alive", side_effect=lambda pid: pid == 42):
+            self.assertFalse(rx.restart_pending(self.source))
+
+    def test_f4_cancel_prevents_a_later_resume(self):
+        self.save_plan()
+        with patch.object(sys, "stdout", StringIO()):
+            rx.command_restart(self.args("--cancel"))
+        with patch.object(rx, "observe", return_value=seen(exists=False)):
+            with self.assertRaises(rx.RxError) as caught:
+                rx.restart_one(self.source, self.args())
+        self.assertEqual(caught.exception.kind, "finished")
+        self.create.assert_not_called()
+
+    def test_f5_kill_clears_plan_and_finishes_the_parent(self):
+        self.save_plan()
+        with patch.object(sys, "stdout", StringIO()):
+            rx.command_kill(SimpleNamespace(target="owner"))
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+        self.assertEqual(state.read_record(CHILD)["state"], "finished")
+        self.assertTrue(rx.orphaned(state.read_record(OTHER)))
+        with self.assertRaises(rx.RxError):
+            rx.active_restart(self.source, self.plan)
+
+    def test_f5_rm_keeps_a_finished_parent_until_orphan_cleanup(self):
+        self.save_plan()
+        with patch.object(rx, "observe", return_value=seen(exists=False)), patch.object(sys, "stdout", StringIO()):
+            rx.command_rm(SimpleNamespace(target="owner"))
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+        self.assertFalse(rx.is_live(state.read_record(CHILD)))
+        self.assertTrue(rx.orphaned(state.read_record(OTHER)))
+
+    def test_f5_orphan_cleanup_cancels_the_plan_once(self):
+        self.save_plan()
+        self.save(record(PARENT, "parent", state="finished"))
+        with patch.object(rx, "observe", return_value=self.observation()):
+            rx.watch_once({})
+            rx.watch_once({})
+        self.assertEqual(self.closed.count(CHILD), 1)
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+        self.assertFalse(rx.is_live(state.read_record(CHILD)))
+
+    def test_f6_unknown_access_flags_refuse_before_exit(self):
+        for option in ("--settings", "--allowedTools", "--disallowedTools", "--mcp-config",
+                       "--strict-mcp-config", "--append-system-prompt"):
+            with self.subTest(option=option), patch.object(Path, "read_bytes", return_value=f"claude\\0{option}\\0value".replace("\\0", "\0").encode()), \
+                    patch.object(rx, "observe", return_value=self.observation()), patch.object(rx, "deliver") as deliver:
+                with self.assertRaises(rx.RxError) as caught:
+                    rx.restart_one(self.source, self.args())
+            self.assertEqual(caught.exception.kind, "blocked")
+            deliver.assert_not_called()
+            self.assertNotIn("restart_plan", state.read_record(CHILD))
+
+    def test_f6_unreadable_command_refuses_before_exit(self):
+        with patch.object(Path, "read_bytes", side_effect=OSError()), \
+                patch.object(rx, "observe", return_value=self.observation()), patch.object(rx, "deliver") as deliver:
+            with self.assertRaises(rx.RxError) as caught:
+                rx.restart_one(self.source, self.args())
+        self.assertEqual(caught.exception.kind, "blocked")
+        deliver.assert_not_called()
+
+    def test_f7_session_background_status_blocks_an_idle_prompt(self):
+        for status in ("busy", "shell", None):
+            self.session(42, status=status)
+            with self.subTest(status=status), patch.object(rx, "observe", return_value=self.observation()), \
+                    patch.object(rx.time, "monotonic", side_effect=[0, 2]), patch.object(rx, "deliver") as deliver:
+                with self.assertRaises(rx.RxError) as caught:
+                    rx.restart_one(self.source, self.args("--force", "--timeout", "1"))
+            self.assertEqual(caught.exception.kind, "timeout")
+            deliver.assert_not_called()
+
+    def test_f8_watcher_starts_after_both_locks_are_released(self):
+        def ensure():
+            folder = state.state_home() / "rx"
+            for path in (folder / "watch.lock", folder / "restarts/restart.lock"):
+                with path.open("a") as stream:
+                    rx.fcntl.flock(stream, rx.fcntl.LOCK_EX | rx.fcntl.LOCK_NB)
+
+        with patch.object(rx, "restart_locked", return_value={"restarted": True}), \
+                patch.object(rx, "ensure_watcher", side_effect=ensure) as watcher:
+            rx.restart_one(self.source, self.args())
+        watcher.assert_called_once()
+
+    def test_f9_candidate_and_verified_record_start_fresh(self):
+        self.save_plan()
+        candidate = rx.replace_restart_pane(self.source, self.plan)
+        self.assertTrue(candidate["fresh"])
+        self.assertEqual(candidate["state"], "starting")
+        self.assertFalse(rx.ready(candidate)[0])
+        rx.commit_restart(self.source, self.plan, candidate, 43)
+        current = state.read_record(REPLACEMENT)
+        self.assertTrue(current["fresh"])
+        with patch.object(rx, "observe", return_value=seen()):
+            self.assertFalse(rx.ready(current)[0])
+
+    def test_f10_claude_under_a_shell_is_refused(self):
+        observation = self.observation()
+        observation["child"] = {"pid": 1, "name": "bash"}
+        with patch.object(rx, "observe", return_value=observation), patch.object(rx, "deliver") as deliver:
+            with self.assertRaises(rx.RxError) as caught:
+                rx.restart_one(self.source, self.args())
+        self.assertIn("supported shell", str(caught.exception))
+        deliver.assert_not_called()
+        self.assertEqual(self.closed, [])
+
+    def test_f11_owned_session_and_window_label_are_kept(self):
+        self.source.update(own_session=True, session_id="session:lone")
+        self.save(self.source)
+        self.run_restart()
+        self.assertEqual(state.read_record(REPLACEMENT)["session_id"], "session:lone")
+        self.assertTrue(state.read_record(REPLACEMENT)["own_session"])
+        labels = [call.args[2] for call in self.api.call_args_list if call.args[1] == "session.set_window_label"]
+        self.assertEqual(labels, [{"session_id": "session:lone", "window_id": "window:new", "label": "owner"}])
+
+    def test_l1_moved_session_is_saved_and_used_for_delivery(self):
+        def rex(*args, **kwargs):
+            if args[-1] == "process":
+                if "session:s" in args:
+                    return SimpleNamespace(returncode=1, stdout="")
+                info = {"foreground": {"pid": 42, "cwd": self.project}, "child": {"pid": 42}}
+                return SimpleNamespace(returncode=0, stdout=json.dumps(info))
+            if args[-1] == "program_status":
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"records": [self.observation()["status"]]}))
+            return SimpleNamespace(returncode=0, stdout="{}")
+
+        with patch.object(rx, "rex", side_effect=rex), patch.object(rx, "session_of", return_value="session:moved"):
+            rx.observe(self.source)
+            self.assertTrue(rx.arm_restart(state.read_record(CHILD), self.plan))
+        self.assertEqual(state.read_record(CHILD)["session_id"], "session:moved")
+        events = [call.args for call in self.api.call_args_list if call.args[1] == "block.event"]
+        self.assertEqual(events[0][0], "session:moved")
+
+    def test_l2_idle_scan_continues_after_one_rex_error(self):
+        def observe(item):
+            if item["block_id"] == CHILD:
+                raise rx.RxError("rex", "one pane failed")
+            return self.observation()
+
+        with patch.object(rx, "observe", side_effect=observe), \
+                patch.object(rx, "restart_one", return_value={"restarted": True}) as restart, \
+                patch.object(sys, "stdout", StringIO()) as output:
+            code = rx.command_restart(rx.parser().parse_args(["restart", "--idle"]))
+        self.assertEqual(code, 1)
+        restart.assert_called_once()
+        self.assertEqual(len(json.loads(output.getvalue())["targets"]), 2)
+
+    def test_l3_idle_scan_skips_hypervisor_without_an_error(self):
+        self.source["labels"] = {"role": "hypervisor"}
+        self.save(self.source)
+        with patch.object(rx, "observe", return_value=self.observation()), \
+                patch.object(rx, "restart_one", return_value={"restarted": True}), \
+                patch.object(sys, "stdout", StringIO()) as output:
+            code = rx.command_restart(rx.parser().parse_args(["restart", "--idle"]))
+        self.assertEqual(code, 0)
+        targets = json.loads(output.getvalue())["targets"]
+        self.assertTrue(any(item.get("skipped") for item in targets))
+        self.assertFalse(any(item.get("error") for item in targets))
+
+    def test_l4_startup_model_does_not_override_resume(self):
+        argv = b"claude\0--model\0old-model\0"
+        with patch.object(Path, "read_bytes", return_value=argv), patch.object(rx, "observe", return_value=self.observation()):
+            plan = rx.restart_plan(self.source, self.args(), rx.time.monotonic() + 10)
+        self.assertEqual(plan["command"], ["claude", "--resume", "exact-session"])
+
+    def test_l5_session_project_directory_wins_over_foreground_cwd(self):
+        observation = self.observation()
+        observation["foreground"]["cwd"] = "/tmp/different-directory"
+        with patch.object(rx, "observe", return_value=observation):
+            plan = rx.restart_plan(self.source, self.args(), rx.time.monotonic() + 10)
+        self.assertEqual(plan["cwd"], self.project)
+
+    def test_l6_real_session_file_with_missing_id_refuses_exit(self):
+        (self.home / ".claude/sessions/42.json").write_text('{"status": "idle"}')
+        with patch.object(rx, "observe", return_value=self.observation()), patch.object(rx, "deliver") as deliver:
+            with self.assertRaises(rx.RxError):
+                rx.restart_one(self.source, self.args())
+        deliver.assert_not_called()
+
+    def test_n1_plan_waits_unlocked_before_the_final_check(self):
+        paused = []
+
+        def sleep(seconds):
+            self.assertGreaterEqual(seconds, 1)
+            self.assertIn("restart_plan", state.read_record(CHILD))
+            self.assertEqual(rx.REGISTRY_DEPTH.get(), 0)
+            with (state.state_home() / "rx/registry.lock").open("a") as stream:
+                rx.fcntl.flock(stream, rx.fcntl.LOCK_EX | rx.fcntl.LOCK_NB)
+            paused.append(True)
+
+        def observe(item):
+            self.assertTrue(paused)
+            self.assertGreater(rx.REGISTRY_DEPTH.get(), 0)
+            return self.observation("working")
+
+        with patch.object(rx.time, "sleep", side_effect=sleep), patch.object(rx, "observe", side_effect=observe), \
+                patch.object(rx, "deliver") as deliver:
+            self.assertFalse(rx.arm_restart(self.source, self.plan))
+        deliver.assert_not_called()
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+
+    def test_n1_expired_deadline_during_settle_sends_no_exit(self):
+        with patch.object(rx, "deliver") as deliver:
+            with self.assertRaises(rx.RxError) as caught:
+                rx.arm_restart(self.source, self.plan, deadline=0)
+        self.assertEqual(caught.exception.kind, "timeout")
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+        deliver.assert_not_called()
+
+    def test_n2_permission_overrides_refuse_before_exit(self):
+        for option in (b"--permission-mode\0plan", b"--permission-mode=acceptEdits", b"--dangerously-skip-permissions"):
+            with self.subTest(option=option), patch.object(Path, "read_bytes", return_value=b"claude\0" + option), \
+                    patch.object(rx, "observe", return_value=self.observation()), patch.object(rx, "deliver") as deliver:
+                with self.assertRaises(rx.RxError) as caught:
+                    rx.restart_one(self.source, self.args())
+            self.assertIn("permission override", str(caught.exception))
+            deliver.assert_not_called()
+            self.assertNotIn("restart_plan", state.read_record(CHILD))
+
+    def test_n3_replacement_environment_removes_the_child_marker(self):
+        environment = {**os.environ, "CLAUDE_CODE_CHILD_SESSION": "1"}
+        result = subprocess.run([*rx.restart_environment(self.source), sys.executable, "-c",
+                                 "import os; print('CLAUDE_CODE_CHILD_SESSION' in os.environ)"],
+                                env=environment, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "False")
+        self.save_plan()
+        rx.replace_restart_pane(self.source, self.plan)
+        command = self.create.call_args.args
+        start = command.index("env")
+        self.assertEqual(command[start:start + 3], ("env", "-u", "CLAUDE_CODE_CHILD_SESSION"))
+
+    def test_n4_rm_removes_older_replacement_links(self):
+        old, middle, current = "block:older", "block:middle", "block:newer"
+        self.save(record(old, "gone", state="finished", replacement_block_id=middle),
+                  record(middle, "gone", state="finished", replacement_block_id=current),
+                  record(current, "gone", state="finished"))
+        with patch.object(sys, "stdout", StringIO()):
+            rx.command_rm(SimpleNamespace(target="gone"))
+        for block_id in (old, middle, current):
+            self.assertIsNone(state.read_record(block_id))
+        for command in ("get", "rm"):
+            with self.subTest(command=command):
+                args = rx.parser().parse_args([command, "gone"])
+                with self.assertRaises(rx.RxError) as caught:
+                    args.func(args)
+                self.assertEqual(caught.exception.kind, "not_found")
+                self.assertNotIn("replacement record is missing", str(caught.exception))
+
+    def test_n5_wait_reports_a_plan_as_restarting(self):
+        self.save_plan()
+        with patch.object(rx.time, "monotonic", side_effect=[0, 2]), patch.object(rx, "observe") as observe:
+            result, code = rx.wait_one(self.source, SimpleNamespace(timeout=1, interval=1, output=None))
+        self.assertEqual((code, result["status"], result["exists"]), (124, "restarting", True))
+        self.assertNotEqual(result["reason"], "exit")
+        observe.assert_not_called()
+        for mode in ("any", "all"):
+            with self.subTest(mode=mode), patch.object(rx.time, "monotonic", side_effect=[0, 2]):
+                result, code = rx.wait_children(SimpleNamespace(timeout=1, interval=1, children=mode))
+            self.assertEqual((code, result["children"][0]["status"]), (124, "restarting"))
+            self.assertTrue(result["children"][0]["exists"])
+
+    def test_n5_child_block_change_does_not_report_exit_news(self):
+        self.save_plan()
+
+        def complete(_seconds):
+            current = state.read_record(CHILD)
+            current.pop("restart_plan", None)
+            current.update(state="finished", replacement_block_id=REPLACEMENT)
+            self.save(current, record(REPLACEMENT, "owner", parent=PARENT, fresh=True, created_at=rx.now()))
+
+        with patch.object(rx.time, "monotonic", side_effect=[0, 0, 2]), \
+                patch.object(rx.time, "sleep", side_effect=complete), \
+                patch.object(rx, "observe", return_value=self.observation("working", pid=43)):
+            result, code = rx.wait_children(SimpleNamespace(timeout=1, interval=1, children="any"))
+        self.assertEqual((code, result["reason"]), (124, "timeout"))
+        self.assertEqual(result["children"][0]["status"], "working")
+
+    def test_n6_shell_restart_keeps_the_block_and_child_links(self):
+        self.source.update(program="bash", window_id="window:old")
+        self.save(self.source)
+        state_before = state.read_record(CHILD)
+        progress = {"old_alive": True, "resumed": False}
+        commands = []
+
+        def observe(item):
+            if progress["old_alive"]:
+                value = self.observation()
+            elif progress["resumed"]:
+                value = self.observation(pid=43)
+            else:
+                value = seen(pid=7)
+                value["foreground"]["name"] = "bash"
+            value["child"] = {"pid": 7, "name": "bash"}
+            value["ancestors"] = [{"pid": 7, "name": "bash"}]
+            return value
+
+        def deliver(item, text, **kwargs):
+            commands.append(text)
+            if text == "/exit":
+                progress["old_alive"] = False
+            else:
+                self.assertIn("env -u CLAUDE_CODE_CHILD_SESSION", text)
+                self.assertIn("--add-dir /tmp --resume exact-session", text)
+                self.assertFalse(progress["old_alive"])
+                progress["resumed"] = True
+            return True
+
+        argv = b"claude\0--model\0haiku\0original prompt\0--add-dir\0/tmp\0"
+        with patch.object(Path, "read_bytes", return_value=argv), patch.object(rx, "observe", side_effect=observe), \
+                patch.object(rx, "interactive_shell", return_value=True), \
+                patch.object(rx, "process_parent", return_value=7), \
+                patch.object(rx, "shell_prompt_ready", return_value=True), \
+                patch.object(rx, "deliver", side_effect=deliver), \
+                patch.object(rx, "pid_alive", side_effect=lambda pid: progress["old_alive"] if pid == 42 else True):
+            result = rx.restart_one(self.source, self.args())
+        self.assertTrue(result["in_place"])
+        self.assertEqual((result["old_block_id"], result["new_block_id"]), (CHILD, CHILD))
+        self.assertEqual((result["old_pid"], result["new_pid"]), (42, 43))
+        self.assertEqual(len(commands), 2)
+        self.assertFalse(any(call.args[0] == "run" for call in self.create.call_args_list))
+        self.assertEqual(self.closed, [])
+        after = state.read_record(CHILD)
+        for key in ("name", "labels", "parent", "notify", "window_id", "program"):
+            self.assertEqual(after[key], state_before[key])
+        self.assertNotIn("restart_plan", after)
+        self.assertNotIn("replacement_block_id", after)
+        self.assertNotIn("expected_app", after)
+        self.assertEqual(state.read_record(OTHER)["parent"], CHILD)
+        self.assertEqual(rx.resolve(CHILD)["block_id"], CHILD)
+
+    def test_n6_cancel_or_failure_never_closes_the_shell(self):
+        plan = self.save_plan(mode="shell", shell_pid=7, shell_starting=True)
+        with patch.object(rx, "pid_alive", return_value=False):
+            rx.discard_restart_candidate(self.source, plan)
+            self.assertEqual(self.closed, [])
+            rx.cancel_restart(self.source)
+        self.assertEqual(self.closed, [])
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+
+    def test_pid_alive_treats_permission_denied_as_alive(self):
+        with patch.object(rx.os, "kill", side_effect=PermissionError) as kill:
+            self.assertTrue(rx.pid_alive(42))
+        kill.assert_called_once_with(42, 0)
+
+    def test_pid_alive_treats_missing_process_as_dead(self):
+        with patch.object(rx.os, "kill", side_effect=ProcessLookupError) as kill:
+            self.assertFalse(rx.pid_alive(42))
+        kill.assert_called_once_with(42, 0)
+
+    def test_n6_waits_for_the_original_shell_before_typing(self):
+        plan = self.save_plan(mode="shell", shell_pid=7)
+        value = self.observation("working", pid=99)
+        value["child"] = {"pid": 7, "name": "bash"}
+        with patch.object(rx, "observe", return_value=value), patch.object(rx, "pid_alive", return_value=False), \
+                patch.object(rx, "deliver") as deliver:
+            with self.assertRaises(rx.RxError):
+                rx.resume_restart_shell(self.source, plan)
+        deliver.assert_not_called()
+        self.assertEqual(self.closed, [])
+
+    def test_n6_shell_scripts_cannot_receive_the_resume_command(self):
+        for argv in (b"bash\0-c\0claude; read next", b"bash\0script.sh", b"bash\0-ic\0claude; read next"):
+            with self.subTest(argv=argv), patch.object(Path, "read_bytes", return_value=argv):
+                self.assertFalse(rx.interactive_shell(7))
+        with patch.object(Path, "read_bytes", return_value=b"bash\0--noprofile\0--norc\0-i"):
+            self.assertTrue(rx.interactive_shell(7))
+
+    def test_n6_same_pid_with_another_program_is_not_a_shell_return(self):
+        value = seen(pid=7)
+        value["child"] = {"pid": 7, "name": "python3"}
+        value["foreground"]["name"] = "python3"
+        self.assertFalse(rx.shell_returned(value, {"shell_pid": 7}))
+
+    def test_n6_add_dir_keeps_each_unambiguous_directory(self):
+        argv = b"claude\0prompt\0--add-dir\0/tmp\0/var/tmp\0--add-dir=/tmp\0"
+        with patch.object(Path, "read_bytes", return_value=argv):
+            self.assertEqual(rx.claude_flags(42), ["--add-dir", "/tmp", "/var/tmp", "--add-dir", "/tmp"])
+
+    def test_n7_fresh_grace_holds_unknown_startup_status(self):
+        self.source.update(fresh=True, created_at=rx.now())
+        self.save(self.source)
+        with patch.object(rx, "observe", return_value=seen()):
+            self.assertFalse(rx.ready(self.source)[0])
+        self.assertTrue(rx.busy(self.source, seen()))
+        self.assertFalse(rx.restart_ready(self.source, self.observation()))
+        self.source["created_at"] = "2000-01-01T00:00:00+00:00"
+        self.save(self.source)
+        with patch.object(rx, "observe", return_value=seen()):
+            self.assertTrue(rx.ready(self.source)[0])
+
+
+    def test_s1_failed_shell_resume_can_retry_with_the_saved_session(self):
+        self.source.update(program="bash", window_id="window:old")
+        self.save(self.source)
+        progress = {"old_alive": True, "attempts": 0}
+        typed = []
+
+        def observe(item):
+            pid = 42 if progress["old_alive"] else 43 if progress["attempts"] > 1 else 7
+            value = self.observation(pid=pid) if pid != 7 else seen(pid=7)
+            value["foreground"]["name"] = "claude" if pid != 7 else "bash"
+            value["child"] = {"pid": 7, "name": "bash"}
+            value["ancestors"] = [{"pid": 7, "name": "bash"}]
+            return value
+
+        def deliver(item, text, **kwargs):
+            typed.append(text)
+            if text == "/exit":
+                progress["old_alive"] = False
+            else:
+                progress["attempts"] += 1
+                current = state.read_record(CHILD)
+                current["restart_plan"]["shell_started_at"] = 0
+                self.save(current)
+            return True
+
+        with patch.object(rx, "observe", side_effect=observe), patch.object(rx, "deliver", side_effect=deliver), \
+                patch.object(rx, "interactive_shell", return_value=True), patch.object(rx, "process_parent", return_value=7), \
+                patch.object(rx, "shell_prompt_ready", side_effect=lambda *args: not progress["old_alive"] and progress["attempts"] < 2), \
+                patch.object(rx, "pid_alive", side_effect=lambda pid: progress["old_alive"] if pid == 42 else True):
+            with self.assertRaises(rx.RxError) as caught:
+                rx.restart_one(self.source, self.args())
+            self.assertIn("--resume exact-session", caught.exception.details["resume_command"])
+            failed = state.read_record(CHILD)
+            self.assertFalse(failed["restart_plan"].get("shell_starting"))
+            self.assertTrue(failed.get("expected_app"))
+            self.assertTrue(failed["restart_plan"]["shell_failed"])
+            self.assertEqual(state.read_record(OTHER)["parent"], CHILD)
+            result = rx.restart_one(failed, self.args())
+        self.assertTrue(result["restarted"])
+        self.assertEqual((result["old_block_id"], result["new_block_id"]), (CHILD, CHILD))
+        self.assertEqual(progress["attempts"], 2)
+        self.assertEqual(typed.count("/exit"), 1)
+        self.assertEqual(state.read_record(OTHER)["parent"], CHILD)
+
+    def test_s1_cancel_prints_recovery_and_blocks_bare_shell_messages(self):
+        self.save_plan(mode="shell", shell_pid=7, shell_starting=True)
+        with patch.object(sys, "stdout", StringIO()) as output, patch.object(rx, "pid_alive", return_value=False):
+            rx.command_restart(self.args("--cancel"))
+        result = json.loads(output.getvalue())
+        self.assertIn("--resume exact-session", result["resume_command"])
+        bare = seen(pid=7)
+        bare["child"] = {"pid": 7, "name": "bash"}
+        bare["foreground"]["name"] = "bash"
+        with patch.object(rx, "observe", return_value=bare), patch.object(rx, "api") as api:
+            self.assertFalse(rx.ready(self.source)[0])
+            self.assertFalse(rx.deliver(state.read_record(CHILD), "REPORT"))
+            with patch.object(rx.time, "monotonic", side_effect=[0, 2]):
+                with self.assertRaises(rx.RxError):
+                    rx.send_when_ready(self.source, "REPORT", True, 1, 1)
+        api.assert_not_called()
+        with patch.object(rx, "observe", return_value=self.observation(pid=43)), patch.object(rx, "pid_alive", return_value=True):
+            self.assertTrue(rx.ready(self.source)[0])
+
+    def test_t1_raw_force_recovers_failed_and_cancelled_shells(self):
+        bare = seen(pid=7)
+        bare["child"] = {"pid": 7, "name": "bash"}
+        bare["foreground"]["name"] = "bash"
+        for failed in (False, True):
+            with self.subTest(failed=failed):
+                self.source["expected_app"] = "claude-code"
+                self.save(self.source)
+                if failed:
+                    self.save_plan(mode="shell", shell_pid=7, shell_failed=True)
+                else:
+                    self.source.pop("restart_plan", None)
+                    self.save(self.source)
+                with patch.object(rx, "observe", return_value=bare), patch.object(rx, "pid_alive", return_value=False), \
+                        patch.object(rx, "api") as api:
+                    args = rx.parser().parse_args(["send", "--raw", "--force", "owner", "claude --resume exact-session"])
+                    self.assertEqual(rx.command_send(args), 0)
+                self.assertEqual(api.call_args.args[2]["event"]["payload"]["text"], "claude --resume exact-session")
+                self.assertNotIn("restart_plan", state.read_record(CHILD))
+
+    def test_t1_raw_force_cannot_bypass_an_active_shell_restart(self):
+        self.save_plan(mode="shell", shell_pid=7)
+        with patch.object(rx, "observe", return_value=seen(pid=7)), patch.object(rx, "api") as api, \
+                patch.object(rx.time, "monotonic", side_effect=[0, 2]):
+            with self.assertRaises(rx.RxError):
+                rx.send_when_ready(self.source, "command", True, 1, 1, allow_shell=True)
+        api.assert_not_called()
+
+    def test_t2_shell_without_editing_or_bracketed_paste_refuses_before_exit(self):
+        value = self.observation()
+        value["child"] = {"pid": 7, "name": "bash"}
+        value["ancestors"] = [{"pid": 7, "name": "bash"}]
+        for argv in (b"bash\0--noediting\0-i\0", b"dash\0-i\0", b"sh\0-i\0", b"bash\0+o\0emacs\0"):
+            with self.subTest(argv=argv), patch.object(Path, "read_bytes", return_value=argv), \
+                    patch.object(rx, "observe", return_value=value), patch.object(rx, "deliver") as deliver:
+                with self.assertRaises(rx.RxError):
+                    rx.restart_one(self.source, self.args())
+                deliver.assert_not_called()
+        with patch.object(rx, "interactive_shell", return_value=True), patch.object(rx, "process_parent", return_value=7), \
+                patch.object(rx, "observe", return_value=value), patch.object(rx, "rex_json", return_value={"modes": []}), \
+                patch.object(rx, "deliver") as deliver:
+            with self.assertRaises(rx.RxError) as caught:
+                rx.restart_one(self.source, self.args())
+            self.assertIn("bracketed paste", str(caught.exception))
+            deliver.assert_not_called()
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+
+    def test_t4_error_and_cancel_hide_resume_while_old_claude_lives(self):
+        for alive in (True, False):
+            with self.subTest(alive=alive):
+                plan = self.save_plan(mode="shell", shell_pid=7)
+                with patch.object(rx, "pid_alive", return_value=alive), \
+                        patch.object(rx, "restart_plan", return_value=plan), \
+                        patch.object(rx, "wait_restart_exit", side_effect=rx.RxError("timeout", "exit wait failed")):
+                    with self.assertRaises(rx.RxError) as caught:
+                        rx.restart_locked(self.source, self.args())
+                self.assertEqual("resume_command" in caught.exception.details, not alive)
+                self.save_plan(mode="shell", shell_pid=7)
+                with patch.object(rx, "pid_alive", return_value=alive), patch.object(sys, "stdout", StringIO()) as output:
+                    rx.command_restart(self.args("--cancel"))
+                self.assertEqual("resume_command" in json.loads(output.getvalue()), not alive)
+
+    def test_s1_stale_status_for_a_dead_claude_cannot_accept_input(self):
+        self.source["expected_app"] = "claude-code"
+        self.save(self.source)
+        with patch.object(rx, "observe", return_value=self.observation(pid=43)), \
+                patch.object(rx, "pid_alive", return_value=False), patch.object(rx, "api") as api:
+            self.assertFalse(rx.ready(self.source)[0])
+            self.assertFalse(rx.deliver(self.source, "REPORT"))
+        api.assert_not_called()
+
+    def test_s1_error_json_includes_the_resume_command(self):
+        error = rx.RxError("blocked", "failed shell resume", resume_command="claude --resume exact-session")
+        with patch.object(rx, "command_restart", side_effect=error), patch.object(sys, "stderr", StringIO()) as output:
+            code = rx.main(["restart", "owner"])
+        self.assertEqual(code, 9)
+        self.assertEqual(json.loads(output.getvalue())["error"]["resume_command"], "claude --resume exact-session")
+
+    def test_s2_nested_shell_is_refused_before_exit(self):
+        value = self.observation()
+        value["child"] = {"pid": 7, "name": "bash"}
+        value["ancestors"] = [{"pid": 8, "name": "bash"}, {"pid": 7, "name": "bash"}]
+        with patch.object(rx, "observe", return_value=value), patch.object(rx, "interactive_shell", return_value=True), \
+                patch.object(rx, "process_parent", return_value=8), patch.object(rx, "deliver") as deliver:
+            with self.assertRaises(rx.RxError) as caught:
+                rx.restart_one(self.source, self.args())
+        self.assertIn("direct child", str(caught.exception))
+        deliver.assert_not_called()
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+        self.assertEqual(self.closed, [])
+
+    def test_s2_parent_stat_parser_handles_parentheses_in_the_name(self):
+        with patch.object(Path, "read_text", return_value="42 (claude (worker)) S 7 0 0"):
+            self.assertEqual(rx.process_parent(42), 7)
+        with patch.object(Path, "read_text", side_effect=OSError()):
+            self.assertIsNone(rx.process_parent(42))
+
+    def test_t3_ctrl_e_then_ctrl_u_precede_the_resume_paste(self):
+        plan = self.save_plan(mode="shell", shell_pid=7)
+        bare = seen(pid=7)
+        bare["child"] = {"pid": 7, "name": "bash"}
+        bare["foreground"]["name"] = "bash"
+        events = []
+
+        def rex(*args, **kwargs):
+            events.append(args[-1])
+            return SimpleNamespace(returncode=0, stdout="{}")
+
+        def api(session, method, payload):
+            events.append("paste")
+            self.assertIn("--resume exact-session", payload["event"]["payload"]["text"])
+
+        with patch.object(rx, "observe", return_value=bare), patch.object(rx, "pid_alive", return_value=False), \
+                patch.object(rx, "shell_prompt_ready", return_value=True), patch.object(rx, "rex", side_effect=rex), \
+                patch.object(rx, "api", side_effect=api):
+            rx.resume_restart_shell(self.source, plan)
+        self.assertEqual(events, ["ctrl+e", "ctrl+u", "paste", "enter"])
+
+    def test_s6_read_builtin_is_not_a_shell_prompt(self):
+        plan = self.save_plan(mode="shell", shell_pid=7)
+        bare = seen(pid=7)
+        bare["child"] = {"pid": 7, "name": "bash"}
+        bare["foreground"]["name"] = "bash"
+
+        def metadata(*args):
+            if args[-1] == "input_mode":
+                return {"canonical": True, "echo": True, "signals": True}
+            return {"screen": "primary", "modes": [{"name": "bracketed_paste", "set": True}]}
+
+        with patch.object(rx, "observe", return_value=bare), patch.object(rx, "pid_alive", return_value=False), \
+                patch.object(rx, "interactive_shell", return_value=True), patch.object(rx, "capture", return_value="proof$ "), \
+                patch.object(rx, "rex_json", side_effect=metadata), patch.object(rx, "rex") as keys, \
+                patch.object(rx, "deliver") as deliver:
+            with self.assertRaises(rx.RxError) as caught:
+                rx.resume_restart_shell(self.source, plan)
+        self.assertIn("verified prompt", str(caught.exception))
+        keys.assert_not_called()
+        deliver.assert_not_called()
+
+    def test_s6_readline_input_without_a_visible_prompt_is_refused(self):
+        plan = self.save_plan(mode="shell", shell_pid=7)
+        bare = seen(pid=7)
+        bare["child"] = {"pid": 7, "name": "bash"}
+        bare["foreground"]["name"] = "bash"
+
+        def metadata(*args):
+            if args[-1] == "input_mode":
+                return {"canonical": False, "echo": False, "signals": True}
+            return {"screen": "primary", "modes": [{"name": "bracketed_paste", "set": True}]}
+
+        with patch.object(rx, "interactive_shell", return_value=True), patch.object(rx, "rex_json", side_effect=metadata):
+            with patch.object(rx, "capture", return_value="value: "):
+                self.assertFalse(rx.shell_prompt_ready(self.source, plan, bare))
+            with patch.object(rx, "capture", return_value="proof$ # unfinished draft"):
+                self.assertTrue(rx.shell_prompt_ready(self.source, plan, bare))
+
+    def test_s8_wrapped_draft_uses_the_logical_prompt_line(self):
+        plan = self.save_plan(mode="shell", shell_pid=7)
+        bare = seen(pid=7)
+        bare["child"] = {"pid": 7, "name": "bash"}
+        bare["foreground"]["name"] = "bash"
+
+        def metadata(*args):
+            if args[-1] == "input_mode":
+                return {"canonical": False, "echo": False, "signals": True}
+            return {"screen": "primary", "modes": [{"name": "bracketed_paste", "set": True}]}
+
+        def capture(item, unwrap=False):
+            return "proof$ # a long draft" if unwrap else "proof$ # a long\ndraft"
+
+        with patch.object(rx, "interactive_shell", return_value=True), patch.object(rx, "rex_json", side_effect=metadata), \
+                patch.object(rx, "capture", side_effect=capture) as captured:
+            self.assertTrue(rx.shell_prompt_ready(self.source, plan, bare))
+        self.assertTrue(captured.call_args.kwargs["unwrap"])
+
+    def test_s8_retry_does_not_retype_when_new_claude_already_runs(self):
+        plan = self.save_plan(mode="shell", shell_pid=7, shell_starting=True, shell_started_at=0)
+        value = self.observation(pid=43)
+        value["child"] = {"pid": 7, "name": "bash"}
+        with patch.object(rx, "observe", return_value=value), patch.object(rx, "pid_alive", return_value=False), \
+                patch.object(rx, "shell_prompt_ready", return_value=False), patch.object(rx, "deliver") as deliver:
+            rx.resume_restart_shell(self.source, plan)
+        deliver.assert_not_called()
+        self.assertTrue(state.read_record(CHILD)["restart_plan"]["shell_starting"])
+
+    def test_s1_older_watcher_protocol_cannot_ignore_the_bare_shell_guard(self):
+        folder = state.state_home() / "rx"
+        folder.mkdir(parents=True, exist_ok=True)
+        with (folder / "watch.lock").open("a") as stream:
+            rx.fcntl.flock(stream, rx.fcntl.LOCK_EX | rx.fcntl.LOCK_NB)
+            (folder / "watch-version.json").write_text(json.dumps({"pid": os.getpid(), "restart_protocol": 2}))
+            with patch.object(rx, "watcher_lock_pid", return_value=os.getpid()):
+                with self.assertRaises(rx.RxError):
+                    with rx.restart_watcher_guard():
+                        self.fail("older watcher accepted")
+
+
+
+class ClaudeFlagsTests(unittest.TestCase):
+    def test_only_selected_flags_are_copied(self):
+        argv = b"claude\0--model\0haiku\0--resume\0old\0initial prompt\0"
+        with patch.object(Path, "read_bytes", return_value=argv):
+            self.assertEqual(rx.claude_flags(42), [])
+
+    def test_unreadable_argv_refuses_restart(self):
+        with patch.object(Path, "read_bytes", side_effect=OSError()):
+            with self.assertRaises(rx.RxError):
+                rx.claude_flags(42)
+
+
 class WaitTests(Base):
     def args(self, **fields):
         values = {"target": "w-a", "children": None, "output": None, "timeout": 30, "interval": 1}
@@ -476,6 +1532,7 @@ class WatchTests(Base):
     def test_no_notify(self):
         child = state.read_record(CHILD)
         child["notify"] = False
+        self.save(child)
         rx.watch_record(child, seen("error"))
         self.assertEqual(self.notes(), [])
 
