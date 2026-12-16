@@ -44,6 +44,9 @@ The profile extends the built-in `:workspace` profile.
 The repository `config`, `hooks`, `info`, and `packed-refs` stay read-only.
 The network stays closed. Do not open it to reach the Rex socket.
 
+A live worker added a file and created a commit in a linked worktree.
+`[test: live Codex worker, Codex 0.177.4]`
+
 ## Worker home
 
 Every launch uses `$XDG_STATE_HOME/rx/codex-home`. Without `XDG_STATE_HOME`,
@@ -88,6 +91,10 @@ The file forbids direct calls to `sudo`, `curl`, `wget`, `ssh`, `scp`,
 - `git push`, `fetch`, `pull`, `clone`, and `ls-remote`.
 - `npm install`, `i`, `ci`, `add`, `update`, and `exec`.
 
+A live worker refused `gh`, `curl`, `sudo`, `git push`, `git fetch`, and
+`npm install` before execution.
+`[test: live Codex worker, Codex 0.177.4]`
+
 These prefixes do not cover every command form. The sandbox must enforce
 file access and network limits. Prefix rules cannot restrict the current
 folder. `[code: Codex 0.177.4, execpolicy-rules/src/rule.rs:59]`
@@ -103,6 +110,11 @@ The configuration link shares settings and trust entries with the user.
 Codex writes through valid configuration links when it saves changes.
 This is intentional for shared trust. The launcher does not edit the
 source configuration. `[code: Codex 0.177.4, core/src/config/edit.rs:826]`
+
+Codex keys hook trust by the `hooks.json` path. The worker home gives that
+file a new path. Trust the hooks once in a worker. Trust them again after
+each hook change.
+`[code: Codex 0.177.4, app-server/src/effective_plugin_change.rs:112]`
 
 Codex also follows the authentication link when it saves refreshed tokens.
 The tokens remain shared. `[code: Codex 0.177.4, login/src/auth/storage.rs:275]`
@@ -130,6 +142,12 @@ session or history files. Its status checks need no path change.
 not scan Codex sessions. `rx-hc-codex-notify` preserves `CODEX_HOME` for both
 child hooks. `[code: bin/rx-codex-notify:32]`
 `[code: bin/rx-hc-codex-notify:25]`
+
+End the worker's final message with `REPORT: <absolute report path> status=<status>`.
+The `status=` field is required. Use `done`, `needs-input`, `failed`, or
+`in-progress`. A live worker's REPORT reached its owner through the worker
+home. `[code: bin/rx-codex-notify:25]`
+`[test: live Codex worker, Codex 0.177.4]`
 
 The legacy `hc-codex-notify` program is external. Its path handling needs a
 live check if installed. A legacy hook that assumes the default Codex home
