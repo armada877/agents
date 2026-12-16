@@ -97,6 +97,31 @@ Codex 0.167.0 supplied this contract during an isolated capture test.
 Other fields do not affect the check.
 Missing arguments, extra arguments, malformed JSON, wrong events, and invalid field types disable the question check.
 
+### Report forwarding
+
+A Codex worker cannot reach the Rex socket from its sandbox. Codex starts the
+notify program itself, not in the tool sandbox. The program sends the report
+line of the worker to its parent:
+
+```sh
+rx send --detach "$RX_PARENT" "REPORT: <report path> status=<status>"
+```
+
+The program sends only when all of these are true:
+
+- `REX_BLOCK` is set, and `RX_PARENT` is a block ID.
+- The last line of the final message is exactly `REPORT: <path> status=<status>`.
+  Only empty space can follow it.
+- `<status>` is `done`, `needs-input`, `failed`, or `in-progress`.
+- `<path>` is absolute. It holds only letters, digits, `.`, `_`, `/`, and `-`.
+- `<path>` is a file under `${XDG_STATE_HOME:-$HOME/.local/state}/hc`, after
+  the program resolves each link.
+
+It sends only that line, and only to `RX_PARENT`. It runs the `rx` next to
+itself. A failed send does not change the exit code.
+
+### Status check
+
 The program reads `REX_BLOCK` and the rx record of that block, as the Stop hook does.
 A nonempty string in `labels.decision` or a direct question causes one write to `/dev/tty`.
 The shared filter checks the final message. It does not read a transcript.
@@ -108,7 +133,7 @@ No other label affects the result. The program does not clear labels or report `
 Missing `REX_BLOCK` or an unavailable tty produces no output.
 Without a matching question, absent labels, whitespace labels, and an invalid or missing record produce no output.
 A record larger than 64 KiB counts as missing.
-The hooks run no program for the label check. They do not search `PATH`.
+The hooks run no program for the label check. They do not search `PATH` for it.
 The program always exits successfully for these cases.
 An installed notify program is required for this status change.
 The surrounding terminal must support OSC 7501. Rex supports it.

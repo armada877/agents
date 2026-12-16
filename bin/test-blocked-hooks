@@ -323,6 +323,80 @@ class StopLabelTests(unittest.TestCase):
         run.assert_not_called()
 
 
+class ReportForwardTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.report = self.root / "hc/repo/goal/worker/report.md"
+        self.report.parent.mkdir(parents=True)
+        self.report.write_text("done\n")
+        self.env = {"REX_BLOCK": BLOCK, "RX_PARENT": "block:parent", "XDG_STATE_HOME": str(self.root)}
+
+    def forward(self, text, env=None):
+        payload = json.dumps({"type": "agent-turn-complete", "last-assistant-message": text})
+        with patch.object(notify.sys, "argv", ["rx-codex-notify", payload]), patch.dict(os.environ, self.env if env is None else env, clear=True), patch.object(notify.subprocess, "run") as run, patch("builtins.open", mock_open()):
+            self.assertEqual(notify.main(), 0)
+        return run
+
+    def assert_sent(self, run, line):
+        rx = str(Path(__file__).resolve().with_name("rx"))
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], [sys.executable, rx, "send", "--detach", "block:parent", line])
+
+    def test_last_line_is_sent_to_parent(self):
+        for status in ["done", "needs-input", "failed", "in-progress"]:
+            line = f"REPORT: {self.report} status={status}"
+            for text in [line, f"The work is complete.\n\n{line}\n"]:
+                with self.subTest(text=text):
+                    self.assert_sent(self.forward(text), line)
+
+    def test_inexact_lines_are_not_sent(self):
+        line = f"REPORT: {self.report} status=done"
+        for text in ["", "Done.", f" {line}", f"`{line}`", f"{line}.", f"{line} now", f"{line}\nMore text.",
+                     f"Say {line}", f"REPORT: {self.report} status=ok", f"REPORT:  {self.report} status=done",
+                     "REPORT: report.md status=done", f"REPORT: {self.report}; x status=done", None, 1]:
+            with self.subTest(text=text):
+                self.forward(text).assert_not_called()
+
+    def test_paths_outside_state_folder_are_not_sent(self):
+        outside = self.root / "outside.md"
+        outside.write_text("x\n")
+        link = self.report.with_name("link.md")
+        link.symlink_to(outside)
+        loop = self.report.with_name("loop.md")
+        loop.symlink_to(loop)
+        for path in [outside, link, loop, f"{self.root}/hc/../outside.md", self.report.with_name("absent.md"),
+                     self.report.parent]:
+            with self.subTest(path=path):
+                self.forward(f"REPORT: {path} status=done").assert_not_called()
+
+    def test_default_state_folder(self):
+        report = self.root / ".local/state/hc/report.md"
+        report.parent.mkdir(parents=True)
+        report.write_text("x\n")
+        env = {"REX_BLOCK": BLOCK, "RX_PARENT": "block:parent", "HOME": str(self.root)}
+        line = f"REPORT: {report} status=done"
+        self.assert_sent(self.forward(line, env), line)
+
+    def test_missing_or_invalid_parent(self):
+        line = f"REPORT: {self.report} status=done"
+        for parent in ["", "h", "block:a b", "--force"]:
+            with self.subTest(parent=parent):
+                self.forward(line, {**self.env, "RX_PARENT": parent}).assert_not_called()
+
+    def test_without_terminal(self):
+        env = {key: value for key, value in self.env.items() if key != "REX_BLOCK"}
+        self.forward(f"REPORT: {self.report} status=done", env).assert_not_called()
+
+    def test_failed_send_keeps_success(self):
+        for error in [OSError(), subprocess.TimeoutExpired("rx", 1)]:
+            payload = json.dumps({"type": "agent-turn-complete",
+                                  "last-assistant-message": f"REPORT: {self.report} status=done"})
+            with patch.object(notify.sys, "argv", ["rx-codex-notify", payload]), patch.dict(os.environ, self.env, clear=True), patch.object(notify.subprocess, "run", side_effect=error):
+                self.assertEqual(notify.main(), 0)
+
+
 class NotifyTests(unittest.TestCase):
     def run_notify(self, record, tty_error=None, env=None, args=None):
         registry = Registry(record)
