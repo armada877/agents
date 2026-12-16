@@ -371,7 +371,9 @@ class RunTests(Base):
             self.assertEqual(rx.command_run(self.run_args()), 0)
         command = rex_json.call_args.args
         tail = list(command[command.index("--") + 1:])
-        self.assertEqual(tail, ["env", "RX_NAME=w-a", f"RX_PARENT={PARENT}", "RX_ROLE=worker", "claude", "go"])
+        self.assertEqual(tail[:4], ["env", "RX_NAME=w-a", f"RX_PARENT={PARENT}", "RX_ROLE=worker"])
+        self.assertTrue(tail[4].startswith("RX_RESTART_MARKER="))
+        self.assertEqual(tail[5:], ["sh", "-m", "-c", rx.RESTART_WRAPPER, "rx-agent", "claude", "go"])
         self.assertIn("--focus=false", command)
         api.assert_called_once()
         saved = state.read_record(CHILD)
@@ -396,6 +398,147 @@ class RunTests(Base):
         for name in ("W-A", "-a", "a" * 33, "a/b"):
             with self.subTest(name=name), self.assertRaises(rx.RxError):
                 rx.command_run(self.run_args(name=name))
+
+
+class RestartTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.marker = str(Path(os.environ["XDG_STATE_HOME"]) / "restart")
+        self.child = record(CHILD, "w-a", restart_marker=self.marker)
+        self.save(self.child)
+
+    def args(self, *options):
+        return rx.parser().parse_args(["restart", "w-a", *options])
+
+    def observation(self, state_name="idle", pid=42, **fields):
+        value = seen(state_name, app="claude-code", pid=pid)
+        value["foreground"].update(name="claude", cwd="/tmp/scratch 'quoted'")
+        value["status"].update(fields)
+        return value
+
+    def test_dry_run_preserves_record_and_sends_nothing(self):
+        before = state.read_record(CHILD)
+        with patch.object(rx, "observe", return_value=self.observation()), \
+                patch.object(rx, "capture", return_value="❯ "), patch.object(rx, "deliver") as deliver:
+            result = rx.restart_one(self.child, self.args("--dry-run"))
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(result["steps"][-1], "claude --continue")
+        self.assertEqual(state.read_record(CHILD), before)
+        self.assertFalse(Path(self.marker).exists())
+        deliver.assert_not_called()
+
+    def test_force_does_not_bypass_busy_or_prompts(self):
+        for state_name, fields, labels, screen in (
+                ("working", {}, {}, "❯ "), ("blocked", {}, {}, "❯ "),
+                ("idle", {"kind": "permission"}, {}, "❯ "),
+                ("done", {"kind": "question"}, {}, "❯ "),
+                ("idle", {}, {"decision": "approve?"}, "❯ "),
+                ("idle", {}, {}, "❯ user draft"), ("error", {}, {}, "❯ ")):
+            with self.subTest(state_name=state_name, fields=fields, labels=labels, screen=screen):
+                self.child["labels"] = labels
+                self.save(self.child)
+                with patch.object(rx, "observe", return_value=self.observation(state_name, **fields)), \
+                        patch.object(rx, "capture", return_value=screen), patch.object(rx, "deliver") as deliver, \
+                        patch.object(rx.time, "monotonic", side_effect=[0, 2]):
+                    args = self.args("--force", "--timeout", "1")
+                    with self.assertRaises(rx.RxError) as caught:
+                        rx.restart_one(self.child, args)
+                self.assertEqual(caught.exception.kind, "timeout")
+                deliver.assert_not_called()
+
+    def test_hypervisor_needs_force(self):
+        self.child["labels"] = {"role": "hypervisor"}
+        with patch.object(rx, "observe") as observe:
+            with self.assertRaises(rx.RxError) as caught:
+                rx.restart_one(self.child, self.args())
+        self.assertEqual(caught.exception.kind, "blocked")
+        observe.assert_not_called()
+
+    def test_codex_and_direct_panes_are_skipped(self):
+        for app, marker in (("codex", self.marker), ("claude-code", None)):
+            self.child["restart_marker"] = marker
+            observation = self.observation()
+            observation["status"]["app"] = app
+            with patch.object(rx, "observe", return_value=observation), patch.object(rx, "deliver") as deliver:
+                self.assertIn("skipped", rx.restart_one(self.child, self.args()))
+            deliver.assert_not_called()
+
+    def test_restart_waits_for_exit_then_launches_in_same_pane(self):
+        before = state.read_record(CHILD)
+        old = self.observation()
+        shell = seen(None, pid=20)
+        shell["foreground"]["name"] = "bash"
+        new = self.observation(pid=43)
+        sent = []
+
+        def deliver(item, text):
+            self.assertEqual(item["block_id"], CHILD)
+            sent.append(text)
+            if text == "/exit":
+                self.assertTrue(Path(self.marker).exists())
+                Path(self.marker).unlink()
+
+        with patch.object(rx, "observe", side_effect=[old, old, old, shell, new]), \
+                patch.object(rx, "capture", return_value="❯ "), patch.object(rx, "deliver", side_effect=deliver), \
+                patch.object(rx.os, "kill", side_effect=[None, ProcessLookupError()]):
+            result = rx.restart_one(self.child, self.args())
+        self.assertEqual((result["old_pid"], result["new_pid"]), (42, 43))
+        self.assertEqual(sent[0], "/exit")
+        words = rx.shlex.split(sent[1])
+        self.assertEqual(words[:4], ["cd", "--", "/tmp/scratch 'quoted'", "&&"])
+        self.assertEqual(words[-2:], ["claude", "--continue"])
+        self.assertEqual(state.read_record(CHILD), before)
+
+    def test_exit_timeout_never_sends_a_shell_command(self):
+        old = self.observation()
+        with patch.object(rx, "observe", return_value=old), patch.object(rx, "capture", return_value="❯ "), \
+                patch.object(rx, "deliver") as deliver, patch.object(rx.os, "kill"), \
+                patch.object(rx.time, "monotonic", side_effect=[0, 0, 0, 2]):
+            with self.assertRaises(rx.RxError) as caught:
+                rx.restart_one(self.child, self.args("--timeout", "1"))
+        self.assertEqual(caught.exception.kind, "timeout")
+        deliver.assert_called_once_with(self.child, "/exit")
+        self.assertFalse(Path(self.marker).exists())
+
+    def test_existing_marker_refuses_a_second_restart(self):
+        Path(self.marker).touch()
+        with patch.object(rx, "observe", return_value=self.observation()), \
+                patch.object(rx, "capture", return_value="❯ "), patch.object(rx, "deliver") as deliver:
+            with self.assertRaises(rx.RxError) as caught:
+                rx.restart_one(self.child, self.args())
+        self.assertEqual(caught.exception.kind, "live")
+        deliver.assert_not_called()
+        self.assertTrue(Path(self.marker).exists())
+
+    def test_missing_pid_never_sends_input(self):
+        with patch.object(rx, "observe", return_value=self.observation(pid=None)), \
+                patch.object(rx, "deliver") as deliver, patch.object(rx.time, "monotonic", side_effect=[0, 2]):
+            with self.assertRaises(rx.RxError) as caught:
+                rx.restart_one(self.child, self.args("--timeout", "1"))
+        self.assertEqual(caught.exception.kind, "timeout")
+        deliver.assert_not_called()
+
+    def test_wrapper_keeps_normal_exit_code(self):
+        result = subprocess.run(["sh", "-m", "-c", rx.RESTART_WRAPPER, "rx-agent", "sh", "-c", "exit 7"],
+                                env={**os.environ, "RX_RESTART_MARKER": self.marker}, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 7)
+        self.assertFalse(Path(self.marker).exists())
+
+    def test_idle_selects_only_safe_targets(self):
+        self.save(record(OTHER, "w-b"), record(PARENT, "o-a"))
+        with patch.object(rx, "observe", side_effect=lambda item: self.observation(
+                "idle" if item["block_id"] == CHILD else "blocked")), \
+                patch.object(rx, "capture", return_value="❯ "), \
+                patch.object(rx, "restart_one", return_value={"dry_run": True}) as restart, \
+                patch.object(sys, "stdout", StringIO()):
+            rx.command_restart(rx.parser().parse_args(["restart", "--idle", "--dry-run"]))
+        self.assertEqual(restart.call_count, 1)
+        self.assertEqual(restart.call_args.args[0]["block_id"], CHILD)
+
+    def test_target_and_timeout_validation(self):
+        for options in ([], ["w-a", "--idle"], ["w-a", "--timeout", "0"]):
+            with self.subTest(options=options), self.assertRaises(rx.RxError):
+                rx.command_restart(rx.parser().parse_args(["restart", *options]))
 
 
 class WaitTests(Base):

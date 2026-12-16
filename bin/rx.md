@@ -33,6 +33,8 @@ rx read <t> [--lines N]
 rx send <t> "<text>"
 rx keys <t> down enter
 rx wait <t> [--output X] [--timeout S]
+rx restart <t> [--timeout S] [--dry-run] [--force]
+rx restart --idle [--timeout S] [--dry-run] [--force]
 rx wait --children any|all [--timeout S]
 rx label <t> decision="<one line>" decision-kind=approval
 rx kill <t>; rx rm <t>
@@ -128,6 +130,41 @@ It wraps the text in a tag: `<rx from="o-topic">text</rx>`. A message to
 your own child also has `reach="rx send <you> when done or stuck"`. A
 sender with no rx name uses its block ID. `--raw` sends the text without a
 tag.
+
+## Restart
+
+`rx restart NAME` waits for two safe checks, then sends `/exit`.
+A safe check needs `idle` or `done`, an empty input box, and no open decision or prompt.
+It never sends `/exit` while the agent is `working` or `blocked`.
+The default timeout is 600 seconds for each target, including exit and startup.
+A timeout returns exit 124. `[test: bin/test-rx]`
+
+`rx restart --idle` selects all live agents that pass a safe check now.
+It checks each target again before restart. Other agents remain outside this run.
+It prints a result for each target and exits 1 if any target fails.
+`--force` permits `role=hypervisor`. It does not bypass the safe checks.
+`--dry-run` waits for readiness and prints the plan without sending input. `[test: bin/test-rx]`
+
+New `rx run -- claude ...` panes use a shell with job control.
+The shell exits with Claude during a normal exit.
+During restart, a temporary marker makes the shell stay in the same pane.
+The helper waits for the old PID to exit and the shell to reach the foreground.
+It then runs `claude --continue` through a new wrapper in the previous foreground directory.
+The login shell refreshes PATH before it starts Claude.
+The helper keeps the name, labels, parent, and block ID. `[code: bin/rx:448]`
+
+Old direct program panes cannot start another command after exit with the current Rex API.
+The helper skips them with a message. Start new Claude panes with `rx run` to enable restart.
+One string with spaces still runs as a shell command and does not get the wrapper.
+Give `claude` and each argument separately. `[help: rex run]` `[test: bin/test-rx]`
+
+The helper skips Codex and other apps.
+`codex resume --last` selects the newest session for the directory, which can belong to another pane.
+It does not bind the resume command to the target pane's session. `[help: codex resume]`
+
+After an exit or startup timeout, read the pane before you retry.
+The old process can finish its exit after the timeout.
+The helper sends no replacement command before it confirms the old process has exited. `[test: bin/test-rx]`
 
 ## Wait
 

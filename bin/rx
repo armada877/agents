@@ -7,10 +7,12 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import socket
 import subprocess
 import sys
 import time
+import uuid
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -32,6 +34,8 @@ SEND_TIMEOUT = 600
 DETACH_SEND_TIMEOUT = 3600
 SEND_FAILURE_LOG = "send-failures.log"
 HOST = None
+RESTART_WRAPPER = ('"$@"; result=$?; if test -f "$RX_RESTART_MARKER"; then '
+                   'rm -f -- "$RX_RESTART_MARKER"; exec "${SHELL:-/bin/sh}" -l; fi; exit "$result"')
 IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 
 
@@ -397,8 +401,16 @@ def command_run(args):
     labels = parse_labels(args.label)
     cwd = str(Path(args.cwd or os.getcwd()).expanduser().resolve())
     environment = ["env", f"RX_NAME={args.name}", f"RX_PARENT={me()}", f"RX_ROLE={labels.get('role', '')}"]
+    restart_marker = None
+    launch = command
+    if Path(command[0]).name == "claude":
+        folder = rx_state.state_home() / "rx" / "restarts"
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        restart_marker = str(folder / uuid.uuid4().hex)
+        environment.append(f"RX_RESTART_MARKER={restart_marker}")
+        launch = ["sh", "-m", "-c", RESTART_WRAPPER, "rx-agent", *command]
     if args.new_session:
-        created = rex_json("new", args.name, "--window", args.name, "-c", cwd, "--json", "--", *environment, *command)
+        created = rex_json("new", args.name, "--window", args.name, "-c", cwd, "--json", "--", *environment, *launch)
         session_id = created["session_id"]
         window = created["initial_windows"][0]
         block_id, window_id = window["block_ids"][0], window["window_id"]
@@ -406,7 +418,7 @@ def command_run(args):
     else:
         session_id = args.session or caller_session()
         created = rex_json("run", "-s", session_id, "--label", args.name, "-c", cwd, f"--focus={str(args.focus).lower()}",
-                           "--json", "--", *environment, *command)
+                           "--json", "--", *environment, *launch)
         block_id, window_id = created["block_ids"][0], created.get("window_id")
         if window_id:
             api(session_id, "session.set_window_label", {"session_id": session_id, "window_id": window_id, "label": args.name})
@@ -414,9 +426,113 @@ def command_run(args):
               "labels": labels, "parent": me(), "outlive_parent": args.outlive_parent, "notify": not args.no_notify,
               "own_session": args.new_session,
               "cwd": cwd, "program": command[0], "created_at": now(), "fresh": True, "state": "live"}
+    if restart_marker:
+        record["restart_marker"] = restart_marker
     rx_state.write_record(record)
     ensure_watcher()
     print_json({"name": args.name, "block_id": block_id, "session_id": session_id, "window_id": window_id})
+    return 0
+
+
+def restart_ready(record, observation):
+    current = rx_state.read_record(record["block_id"]) or record
+    status = observation.get("status") or {}
+    labels = current.get("labels") or {}
+    return (observation["exists"] and not observation.get("last_exit")
+            and not first_turn_pending(current, observation)
+            and state_of(observation) in ("idle", "done")
+            and not status.get("kind") and not labels.get("decision")
+            and input_is_empty(capture(record)))
+
+
+def restart_one(record, args):
+    if (record.get("labels") or {}).get("role") == "hypervisor" and not args.force:
+        raise RxError("blocked", f"{label(record)} has role=hypervisor: use --force")
+    deadline = time.monotonic() + args.timeout
+    previous = None
+    while True:
+        observation = observe(record)
+        if not observation["exists"] or observation.get("last_exit"):
+            raise RxError("finished", f"{label(record)} is gone")
+        status = observation.get("status") or {}
+        app = status.get("app") or ""
+        if app and app != "claude-code":
+            return {"name": label(record), "skipped": f"unsupported app {app}; codex resume --last can select another session"}
+        if not record.get("restart_marker"):
+            return {"name": label(record), "skipped": "direct program pane cannot restart in place; start a new Claude pane with rx run"}
+        pid = (status.get("owner") or {}).get("pid")
+        foreground = observation.get("foreground") or {}
+        safe = (app == "claude-code" and isinstance(pid, int) and pid > 0
+                and pid == foreground.get("pid") and restart_ready(record, observation))
+        if safe and previous == pid:
+            break
+        if time.monotonic() >= deadline:
+            raise RxError("timeout", f"{label(record)} not ready for restart ({state_of(observation)})")
+        previous = pid if safe else None
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+    cwd = foreground.get("cwd")
+    if not cwd:
+        raise RxError("blocked", f"{label(record)} has no foreground cwd")
+    plan = {"name": label(record), "block_id": record["block_id"], "cwd": cwd,
+            "old_pid": pid, "steps": ["/exit", "wait for Claude to exit", "claude --continue"]}
+    if args.dry_run:
+        return {**plan, "dry_run": True}
+    marker = Path(record["restart_marker"])
+    try:
+        marker.touch(mode=0o600, exist_ok=False)
+    except FileExistsError:
+        raise RxError("live", f"{label(record)} already has a restart in progress") from None
+    try:
+        deliver(record, "/exit")
+        while True:
+            observation = observe(record)
+            foreground = observation.get("foreground") or {}
+            if not observation["exists"] or observation.get("last_exit"):
+                raise RxError("finished", f"{label(record)} exited without a waiting shell")
+            try:
+                os.kill(pid, 0)
+                exited = False
+            except ProcessLookupError:
+                exited = True
+            if exited and foreground.get("name") in ("sh", "bash", "zsh", "fish", "dash") and not marker.exists():
+                break
+            if time.monotonic() >= deadline:
+                raise RxError("timeout", f"{label(record)} did not exit; no new command was sent")
+            time.sleep(0.25)
+        launch = shlex.join(["sh", "-m", "-c", RESTART_WRAPPER, "rx-agent", "claude", "--continue"])
+        deliver(record, f"cd -- {shlex.quote(cwd)} && exec {launch}")
+        while True:
+            observation = observe(record)
+            status = observation.get("status") or {}
+            new_pid = (status.get("owner") or {}).get("pid")
+            if status.get("app") == "claude-code" and new_pid and new_pid != pid:
+                return {**plan, "restarted": True, "new_pid": new_pid,
+                        "foreground": observation.get("foreground")}
+            if not observation["exists"] or observation.get("last_exit"):
+                raise RxError("finished", f"{label(record)} failed to start")
+            if time.monotonic() >= deadline:
+                raise RxError("timeout", f"{label(record)} has no new Claude status; inspect its pane")
+            time.sleep(0.5)
+    finally:
+        marker.unlink(missing_ok=True)
+
+
+def command_restart(args):
+    if bool(args.target) == bool(args.idle):
+        raise RxError("usage", "give NAME or --idle")
+    if args.timeout <= 0:
+        raise RxError("usage", "--timeout must be greater than zero")
+    if args.idle:
+        targets = [record for record in live_records() if restart_ready(record, observe(record))]
+        results = []
+        for record in targets:
+            try:
+                results.append(restart_one(record, args))
+            except RxError as error:
+                results.append({"name": label(record), "error": {"kind": error.kind, "message": str(error)}})
+        print_json({"targets": results})
+        return 1 if any("error" in item for item in results) else 0
+    print_json(restart_one(resolve(args.target), args))
     return 0
 
 
@@ -800,6 +916,14 @@ def parser():
     run.add_argument("--focus", action="store_true")
     run.add_argument("command", nargs=argparse.REMAINDER)
     run.set_defaults(func=command_run)
+
+    restart = commands.add_parser("restart", help="restart Claude in the same pane when idle")
+    restart.add_argument("target", nargs="?")
+    restart.add_argument("--idle", action="store_true", help="select all agents that are idle or done now")
+    restart.add_argument("--force", action="store_true", help="allow role=hypervisor; still wait until idle")
+    restart.add_argument("--dry-run", action="store_true", help="print the plan without sending input")
+    restart.add_argument("--timeout", type=float, default=600)
+    restart.set_defaults(func=command_restart)
 
     listing = commands.add_parser("ls", help="list rx terminals")
     listing.add_argument("--all", action="store_true")
