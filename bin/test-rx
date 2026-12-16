@@ -6,9 +6,11 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -970,18 +972,94 @@ class RestartReviewTests(Base):
         rx.cancel_restart(self.source)
         self.assertIn(HOLDER, self.closed)
 
-    def test_kill_and_rm_refuse_a_replaced_block_id(self):
+    def test_kill_refuses_a_replaced_block_id(self):
         self.save({**self.source, "state": "finished", "replacement_block_id": REPLACEMENT},
                   record(REPLACEMENT, "owner"))
-        for command in ("kill", "rm"):
-            with self.subTest(command=command), patch.object(rx, "terminate_record") as terminate, \
-                    patch.object(rx, "remove_record_links") as remove:
-                with self.assertRaises(rx.RxError) as caught:
-                    getattr(rx, f"command_{command}")(rx.parser().parse_args([command, CHILD]))
-                self.assertEqual(caught.exception.kind, "finished")
-                self.assertIn(REPLACEMENT, str(caught.exception))
-                terminate.assert_not_called()
-                remove.assert_not_called()
+        with patch.object(rx, "terminate_record") as terminate:
+            with self.assertRaises(rx.RxError) as caught:
+                rx.command_kill(rx.parser().parse_args(["kill", CHILD]))
+        self.assertEqual(caught.exception.kind, "finished")
+        self.assertIn(REPLACEMENT, str(caught.exception))
+        terminate.assert_not_called()
+
+    def test_rm_of_a_replaced_block_id_removes_only_that_record(self):
+        first = "block:first"
+        self.save(record(first, "owner", state="finished", replacement_block_id=CHILD),
+                  {**self.source, "state": "finished", "replacement_block_id": REPLACEMENT},
+                  record(REPLACEMENT, "owner"))
+        with patch.object(sys, "stdout", StringIO()):
+            rx.command_rm(rx.parser().parse_args(["rm", CHILD]))
+        self.assertIsNone(state.read_record(CHILD))
+        self.assertEqual(state.read_record(REPLACEMENT)["state"], "live")
+        self.assertEqual(rx.resolve(first)["block_id"], REPLACEMENT)
+        self.assertEqual(self.closed, [])
+
+    def test_kill_holds_the_registry_lock_from_the_check_through_the_close(self):
+        def locked():
+            with (state.state_home() / "rx/registry.lock").open("a") as competitor:
+                try:
+                    rx.fcntl.flock(competitor, rx.fcntl.LOCK_EX | rx.fcntl.LOCK_NB)
+                except OSError:
+                    return True
+            return False
+
+        held = []
+        check, close = rx.replaced_record, rx.terminate_record
+        with patch.object(rx, "replaced_record", side_effect=lambda target: (held.append(locked()), check(target))[1]), \
+                patch.object(rx, "terminate_record", side_effect=lambda *args: (held.append(locked()), close(*args))[1]), \
+                patch.object(sys, "stdout", StringIO()):
+            rx.command_kill(rx.parser().parse_args(["kill", CHILD]))
+        self.assertEqual(held, [True, True])
+
+    def test_base_watcher_expiry_still_ends_the_holder(self):
+        repo = Path(__file__).resolve().parent.parent
+        source = subprocess.run(["git", "-C", str(repo), "show", "a7a4f21:bin/rx"], capture_output=True, text=True)
+        if source.returncode:
+            self.skipTest("base commit is not available")
+        folder = Path(os.environ["XDG_STATE_HOME"]) / "base"
+        folder.mkdir()
+        (folder / "rx").write_text(source.stdout)
+        loader = SourceFileLoader("base_rx", str(folder / "rx"))
+        base = module_from_spec(spec_from_loader("base_rx", loader))
+        loader.exec_module(base)
+        plan = self.save_plan(owner_pid=None, expires_at=0)
+        holder = subprocess.Popen(rx.holder_command(plan, CHILD))
+        self.addCleanup(holder.kill)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            holder.wait(timeout=0.2)
+        with patch.object(base, "pid_alive", return_value=True):
+            base.watch_record(self.source, self.observation())
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+        self.assertEqual(holder.wait(timeout=5), 0)
+
+    def test_close_goal_steps_remove_replaced_children_in_both_orders(self):
+        for old, new in (("block:a-old", "block:b-new"), ("block:b-old", "block:a-new")):
+            with self.subTest(old=old, new=new):
+                self.run_close_goal_steps(old, new)
+
+    def run_close_goal_steps(self, old, new):
+        root = Path(__file__).resolve().parent
+        steps = [textwrap.dedent(block) for block in
+                 re.findall(r"^ *```sh\n(.*?)^ *```", (root / "rx-hypervisor.md").read_text(), re.M | re.S)]
+        script = "set -euo pipefail\nowner_id=" + PARENT + "\n" + "".join(
+            next(step for step in steps if marker in step) for marker in ("stop_and_remove() {", "children=$(jq"))
+        folder = Path(tempfile.mkdtemp(dir=os.environ["XDG_STATE_HOME"]))
+        (folder / "rx").symlink_to(root / "rx")
+        closed = folder / "closed"
+        (folder / "rex").write_text("#!/bin/sh\n"
+                                    f'[ "$1 $2" = "block close" ] && echo "$5" >> "{closed}"\n'
+                                    "echo '{}'\n")
+        (folder / "rex").chmod(0o755)
+        for item in state.records():
+            state.delete_record(item["block_id"])
+        self.save(record(old, "w", parent=PARENT, state="finished", replacement_block_id=new),
+                  record(new, "w", parent=PARENT))
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
+                                env={**os.environ, "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(closed.read_text().split(), [new])
+        self.assertIsNone(state.read_record(old))
+        self.assertIsNone(state.read_record(new))
 
     def test_l1_moved_session_is_saved_and_used_for_delivery(self):
         def rex(*args, **kwargs):

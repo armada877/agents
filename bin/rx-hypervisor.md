@@ -87,11 +87,19 @@ These steps cover direct children only. Workers of workers need separate cleanup
    Check every saved PID, including Codex. Wait up to five seconds for exit.
    If a PID remains, keep its record and tell the user.
    Do not send a signal to an unchecked PID.
+   A restart leaves a finished record for each replaced block ID.
+   For such a record, the command only removes the record.
 
    ```sh
    stop_and_remove() {
-     local target=$1 record pid attempt
+     local target=$1 listing record pid attempt
+     listing=$(rx ls --all) || return 1
+     jq -e --arg id "$target" 'any(.terminals[]; .block_id == $id)' <<< "$listing" >/dev/null || return 0
      record=$(rx get "$target") || return 1
+     if [[ $(jq -r '.block_id' <<< "$record") != "$target" ]]; then
+       rx rm "$target"
+       return
+     fi
      pid=$(jq -r '.foreground.pid // empty' <<< "$record") || return 1
      if jq -e '[.status.app, .status.effective_app, .foreground.name] |
          any(. == "codex")' <<< "$record" >/dev/null && [[ -z "$pid" ]]; then
