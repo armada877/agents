@@ -34,6 +34,7 @@ rx send <t> "<text>"
 rx keys <t> down enter
 rx wait <t> [--output X] [--timeout S]
 rx restart <t> [--timeout S] [--dry-run] [--force]
+rx restart <t> --cancel
 rx restart --idle [--timeout S] [--dry-run] [--force]
 rx wait --children any|all [--timeout S]
 rx label <t> decision="<one line>" decision-kind=approval
@@ -133,44 +134,67 @@ tag.
 
 ## Restart
 
-`rx restart NAME` waits for two safe checks, then sends `/exit`.
-A safe check needs `idle` or `done`, an empty input box, and no open decision or prompt.
-It never sends `/exit` while the agent is `working` or `blocked`.
+`rx restart NAME` waits for two safe checks, then saves a plan and checks again under the registry lock.
+A safe check needs OSC status `idle` or `done`, an empty input box, and no open decision or prompt.
+The Claude session file must also report `status=idle`.
+Session status `busy` or `shell` prevents restart, even when the input prompt looks ready.
+Claude must be the pane program. The helper refuses Claude inside a user shell. `[test: bin/test-rx]`
+
 The default timeout is 600 seconds for each target, including exit and startup.
-A timeout returns exit 124. `[test: bin/test-rx]`
+A timeout returns exit 124.
+`--force` permits `role=hypervisor`. It never bypasses safe checks or the watcher guard.
+`--dry-run` prints the plan without sending input.
+`rx restart --idle` checks each live target separately and continues after a target error.
+It reports hypervisors as skipped unless you use `--force`.
+It exits 1 if any target fails. `[test: bin/test-rx]`
 
-`rx restart --idle` selects all live agents that pass a safe check now.
-It checks each target again before restart. Other agents remain outside this run.
-It prints a result for each target and exits 1 if any target fails.
-`--force` permits `role=hypervisor`. It does not bypass the safe checks.
-`--dry-run` prints the plan without sending input. `[test: bin/test-rx]`
+The helper reads the exact Claude session ID before it sends `/exit`.
+It waits for the old PID and pane to exit, then starts a candidate with `claude --resume ID`.
+It uses the session project directory from the session file.
+The foreground directory can belong to a tool or subdirectory and cannot select the resume project.
+Rex uses its login environment, so PATH selects the current mise version. `[test: bin/test-rx]`
 
-The helper reads the exact Claude session ID before exit.
-It waits for the old PID to exit, then starts a new pane with `claude --resume ID`.
-It uses the old foreground directory and a plain `claude` command through the Rex login environment.
-This lets PATH select the current mise version.
-It keeps the name, labels, parent, notification setting, and session ownership.
+The old record and child links stay in place until the candidate reports the same Claude session ID.
+The helper then keeps the name, labels, parent, notification setting, and Rex session ownership.
 It changes each child record to use the new block as its parent.
-The output lists both block IDs and both PIDs. `[test: bin/test-rx]`
+The replacement keeps the window label and starts with `fresh=True`.
+The output lists both block IDs and both PIDs.
+Names and old block IDs follow committed replacements, including messages queued before restart. `[test: bin/test-rx]`
 
-On Linux, the helper reads the original command and keeps selected flags.
-These flags are `--model`, `--effort`, `--permission-mode`, `--agent`, `--brief`,
-`--disable-slash-commands`, and `--dangerously-skip-permissions`.
-It does not copy the original prompt or settings text into the restart plan.
-If the command is unreadable, it resumes without those flags. `[test: bin/test-rx]`
+On Linux, the helper reads the original command before exit.
+It keeps `--agent`, `--brief`, and `--disable-slash-commands`.
+It omits startup model, effort, and permission overrides so resume uses the current saved session choices.
+It removes old resume and session selectors and supplies the exact session ID.
+It refuses an unreadable command or any launch option that it cannot preserve safely.
+This includes `--add-dir`, tool limits, settings text, and MCP config options.
+It never silently drops an unknown access or security option. `[test: bin/test-rx]`
 
 Restart needs a watcher from this version, or no watcher.
-It refuses an older or unknown watcher before it sends input, including with `--force`.
-Stop the older watcher process, then start `rx watch` from this version before you restart agents.
-The helper checks the watcher protocol and its lock ownership through Linux `/proc` files.
-If it cannot check an active watcher, it refuses the restart.
-Without a watcher, the helper holds its lock during restart. `[test: bin/test-rx]`
+It refuses an older or unknown watcher before it sends input.
+Stop the older watcher process after you verify its PID and command.
+Start the new watcher detached:
 
-The watcher keeps children alive during pane replacement.
-A saved restart plan also protects children after an exit or launch failure.
-Read the pane and retry `rx restart NAME` to use that saved plan.
-The retry uses the saved session ID and does not send another `/exit`.
-The helper sends no replacement command before it confirms the old process has exited. `[test: bin/test-rx]`
+```sh
+nohup rx watch >> "${XDG_STATE_HOME:-$HOME/.local/state}/hc/rx/watch.log" 2>&1 < /dev/null &
+```
+
+The helper checks protocol 2 and watcher lock ownership through Linux `/proc` files.
+If it cannot check an active watcher, it refuses the restart.
+Without a watcher, the helper holds its lock during restart.
+It starts a watcher after it releases that lock, unless `RX_NO_WATCH=1`. `[test: bin/test-rx]`
+
+All rx senders wait while the saved plan exists. `--force` does not bypass the plan.
+A failed candidate leaves the old record and children intact for a retry.
+Read the failure, then retry `rx restart NAME` to use the saved session ID.
+A live old process loses its plan after a failed attempt.
+If the helper dies, watching or sending clears its expired plan while the old process still lives.
+This restores normal watching and lets a retry make new safe checks. `[test: bin/test-rx]`
+
+Use `rx restart NAME --cancel` to remove a saved plan and close its unfinished candidate.
+Cancellation restores normal exit and orphan handling.
+If the old parent has exited, normal orphan handling can close its children.
+`rx kill`, `rx rm`, and orphan cleanup also cancel plans, so a later retry cannot revive an ended agent.
+When children still refer to a removed record, `rx rm` keeps a finished record for orphan cleanup. `[test: bin/test-rx]`
 
 The helper skips Codex and other apps.
 `codex resume --last` selects the newest session for the directory, which can belong to another pane.
