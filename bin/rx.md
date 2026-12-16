@@ -132,6 +132,12 @@ your own child also has `reach="rx send <you> when done or stuck"`. A
 sender with no rx name uses its block ID. `--raw` sends the text without a
 tag.
 
+`rx send` refuses to run in a Codex sandbox, with exit code 1, and sends
+nothing. The sandbox stops the background process of `--detach` when the tool
+call ends. The sign is that process 1 is `codex-linux-sandbox`. A Codex worker
+ends its final message with its `REPORT:` line instead. See
+[blocked-hooks.md](blocked-hooks.md).
+
 ## Restart
 
 `rx restart NAME` waits for two safe checks and saves a plan under the registry lock.

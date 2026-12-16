@@ -36,6 +36,9 @@ PEER_PROBE_TIMEOUT = 5
 SEND_TIMEOUT = 600
 DETACH_SEND_TIMEOUT = 3600
 SEND_FAILURE_LOG = "send-failures.log"
+CODEX_SANDBOX_INIT = Path("/proc/1/cmdline")
+CODEX_SANDBOX_SEND = ("nothing was sent: rx send does not work in a Codex sandbox. "
+                      "End your final message with only this line: REPORT: <report path> status=<status>")
 HOST = None
 REGISTRY_DEPTH = ContextVar("rx_registry_depth", default=0)
 RESTART_PROTOCOL = 3
@@ -1212,7 +1215,17 @@ def deliver_when_ready(args):
     return 0
 
 
+def inside_codex_sandbox():
+    try:
+        program = CODEX_SANDBOX_INIT.read_bytes().split(b"\0")[0]
+    except OSError:
+        return False
+    return os.path.basename(program) == b"codex-linux-sandbox"
+
+
 def command_send(args):
+    if inside_codex_sandbox():
+        raise RxError("sandbox", CODEX_SANDBOX_SEND)
     if args.detach:
         return command_send_detached(args, resolve(args.target))
     if not args.wait_blocked:

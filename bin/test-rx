@@ -310,6 +310,35 @@ class DetachTests(Base):
         popen.assert_not_called()
 
 
+class CodexSandboxSendTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.init = Path(temp.name) / "cmdline"
+
+    def inside(self, program):
+        self.init.write_bytes(program + b"\0--flag\0")
+        with patch.object(rx, "CODEX_SANDBOX_INIT", self.init):
+            return rx.inside_codex_sandbox()
+
+    def test_detection(self):
+        self.assertTrue(self.inside(b"codex-linux-sandbox"))
+        self.assertTrue(self.inside(b"/opt/bin/codex-linux-sandbox"))
+        self.assertFalse(self.inside(b"/usr/lib/systemd/systemd"))
+        with patch.object(rx, "CODEX_SANDBOX_INIT", self.init.with_name("absent")):
+            self.assertFalse(rx.inside_codex_sandbox())
+
+    def test_send_fails_and_queues_nothing(self):
+        for detach in [True, False]:
+            args = SimpleNamespace(detach=detach, wait_blocked=False, target="h", text="REPORT")
+            with self.subTest(detach=detach), patch.object(rx, "inside_codex_sandbox", return_value=True), patch.object(rx.subprocess, "Popen") as popen, patch.object(rx, "resolve") as resolve, patch.object(rx, "deliver_when_ready") as deliver:
+                with self.assertRaisesRegex(rx.RxError, "nothing was sent.*REPORT: <report path>"):
+                    rx.command_send(args)
+                popen.assert_not_called()
+                resolve.assert_not_called()
+                deliver.assert_not_called()
+
+
 class BackgroundFailureTests(Base):
     def setUp(self):
         super().setUp()
