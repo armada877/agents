@@ -94,5 +94,9 @@ rx send --detach <owner> "REPORT: <report path> status=<status>"
 
 If rx fails, end your turn.
 
+A Codex worker does not run `rx`. Its sandbox has no Rex access. It ends its
+final message with only the `REPORT:` line, with a full report path. The notify
+hook sends it.
+
 Copy prompts for another agent unchanged under
 `## Misrouted prompts` in your report.

@@ -48,6 +48,9 @@ class Base(unittest.TestCase):
         sleep = patch.object(rx.time, "sleep")
         sleep.start()
         self.addCleanup(sleep.stop)
+        sandbox = patch.object(rx, "inside_codex_sandbox", return_value=False)
+        sandbox.start()
+        self.addCleanup(sandbox.stop)
 
     def save(self, *records):
         for item in records:
@@ -308,6 +311,35 @@ class DetachTests(Base):
                 rx.command_send(self.args())
         self.assertEqual(caught.exception.kind, "finished")
         popen.assert_not_called()
+
+
+class CodexSandboxSendTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.init = Path(temp.name) / "cmdline"
+
+    def inside(self, program):
+        self.init.write_bytes(program + b"\0--flag\0")
+        with patch.object(rx, "CODEX_SANDBOX_INIT", self.init):
+            return rx.inside_codex_sandbox()
+
+    def test_detection(self):
+        self.assertTrue(self.inside(b"codex-linux-sandbox"))
+        self.assertTrue(self.inside(b"/opt/bin/codex-linux-sandbox"))
+        self.assertFalse(self.inside(b"/usr/lib/systemd/systemd"))
+        with patch.object(rx, "CODEX_SANDBOX_INIT", self.init.with_name("absent")):
+            self.assertFalse(rx.inside_codex_sandbox())
+
+    def test_send_fails_and_queues_nothing(self):
+        for detach in [True, False]:
+            args = SimpleNamespace(detach=detach, wait_blocked=False, target="h", text="REPORT")
+            with self.subTest(detach=detach), patch.object(rx, "inside_codex_sandbox", return_value=True), patch.object(rx.subprocess, "Popen") as popen, patch.object(rx, "resolve") as resolve, patch.object(rx, "deliver_when_ready") as deliver:
+                with self.assertRaisesRegex(rx.RxError, "nothing was sent.*REPORT: <report path>"):
+                    rx.command_send(args)
+                popen.assert_not_called()
+                resolve.assert_not_called()
+                deliver.assert_not_called()
 
 
 class BackgroundFailureTests(Base):
@@ -1940,6 +1972,97 @@ class PeerTests(Base):
         rx.HOST = "peer"
         rx.finish(state.read_record(CHILD))
         self.assertEqual(state.read_record(CHILD)["state"], "live")
+
+
+class RxCodexTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.repo = self.root / "repo"
+        self.tree = self.root / "tree"
+        self.env = {"PATH": f"{self.root}:{os.environ['PATH']}", "HOME": str(self.root),
+                    "GIT_CONFIG_NOSYSTEM": "1"}
+        fake = self.root / "codex"
+        fake.write_text("#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+        fake.chmod(0o755)
+        self.git("init", "-q", "-b", "main", str(self.repo))
+        self.git("-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                 "commit", "-q", "--allow-empty", "-m", "init")
+        self.git("-C", str(self.repo), "worktree", "add", "-q", str(self.tree), "-b", "topic")
+
+    def git(self, *args):
+        subprocess.run(["git", *args], env=self.env, check=True, capture_output=True)
+
+    def run_codex(self, cwd, *args):
+        return subprocess.run([str(Path(__file__).resolve().with_name("rx-codex")), *args],
+                              cwd=cwd, env=self.env, capture_output=True, text=True, timeout=20)
+
+    def test_linked_worktree_adds_profile(self):
+        args = json.loads(self.run_codex(self.tree, "-m", "model", "do the task").stdout)
+        common = self.repo / ".git"
+        git_dir = common / "worktrees/tree"
+        writable = [git_dir, common / "objects", common / "refs/heads", common / "logs/refs/heads"]
+        protected = [git_dir / "commondir", git_dir / "gitdir", git_dir / "config.worktree"]
+        entries = [f'"{path}"="write"' for path in writable] + [f'"{path}"="read"' for path in protected]
+        profile = 'permissions.rx-worker={extends=":workspace",filesystem={' + ",".join(entries) + "}}"
+        self.assertEqual(args, ["-c", 'approval_policy="never"', "-c", 'default_permissions="rx-worker"',
+                                "-c", profile, "-m", "model", "do the task"])
+
+    def test_other_folders_add_no_profile(self):
+        for cwd in [self.repo, self.root]:
+            with self.subTest(cwd=cwd):
+                self.assertEqual(json.loads(self.run_codex(cwd, "-m", "model").stdout),
+                                 ["-c", 'approval_policy="never"', "-m", "model"])
+
+    def assert_refused(self, *args, cwd=None):
+        with self.subTest(args=args):
+            result = self.run_codex(cwd or self.tree, *args)
+            self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+            self.assertIn("rx-codex: ", result.stderr)
+
+    def test_options_that_change_the_policy_are_refused(self):
+        refused = [
+            ["-a", "on-request"], ["-aon-request"], ["-a=on-request"], ["--ask-for-approval", "on-request"],
+            ["--ask-for-approval=on-request"], ["-s", "danger-full-access"], ["-sdanger-full-access"],
+            ["--sandbox=workspace-write"], ["--full-auto"], ["--approve-for-me"], ["--not-so-yolo"], ["--yolo"],
+            ["--dangerously-bypass-approvals-and-sandbox"], ["--dangerously-bypass-hook-trust"],
+            ["-p", "other"], ["-pother"], ["--profile=other"], ["--enable", "network_proxy"], ["--remote", "unix://"],
+            ["--search"], ["-C", "x"], ["-Cx"], ["--cd=x"], ["--worktree"], ["--cloud"],
+        ]
+        keys = ["approval_policy", "approvals_reviewer", "sandbox_mode", "default_permissions", "permissions",
+                "permissions.rx-worker.network.enabled", "sandbox_workspace_write.network_access", "profile",
+                "profiles.x.approval_policy", "projects", "features.network_proxy", "mcp_servers.x.command"]
+        for key in keys:
+            setting = f'{key}="on-request"'
+            refused += [["-c", setting], [f"-c{setting}"], ["--config", setting], [f"--config={setting}"],
+                        ["-c", f" {key} =1"]]
+        for args in refused:
+            self.assert_refused(*args)
+            self.assert_refused(*args, cwd=self.repo)
+        self.assert_refused("-m", "model", "do the task", "-a", "on-request")
+
+    def test_codex_commands_and_missing_values_are_refused(self):
+        for args in [["exec"], ["resume"], ["e", "do the task"], ["do the task", "again now"], ["-m"],
+                     ["-m", "--yolo"], ["-c"], ["--add-dir"]]:
+            self.assert_refused(*args)
+
+    def test_permitted_options_pass_unchanged(self):
+        given = ["-mmodel", "--model=other", "-c", 'model_reasoning_effort="high"', '--config=notify=["x"]',
+                 "--add-dir", str(self.root / "report"), "do the task"]
+        result = self.run_codex(self.tree, *given)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)[-len(given):], given)
+
+    def test_added_folder_must_not_reach_the_git_folder(self):
+        common = self.repo / ".git"
+        for path in [common, common / "hooks", self.repo, self.root, Path("/"), Path("../repo/.git")]:
+            self.assert_refused("--add-dir", str(path))
+            self.assert_refused(f"--add-dir={path}")
+
+    def test_options_after_separator_are_prompt_text(self):
+        args = json.loads(self.run_codex(self.repo, "--", "--yolo").stdout)
+        self.assertEqual(args, ["-c", 'approval_policy="never"', "--", "--yolo"])
 
 
 if __name__ == "__main__":

@@ -75,7 +75,8 @@ status: done | needs-input | failed
 ```
 
 Then run `rx send --detach <owner> "REPORT: <report path> status=<status>"`, and
-end your turn.
+end your turn. A Codex worker ends its final message with only that `REPORT:`
+line instead.
 
 ## Open findings
 
