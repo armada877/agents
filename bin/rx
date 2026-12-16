@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -38,6 +39,7 @@ SEND_FAILURE_LOG = "send-failures.log"
 HOST = None
 REGISTRY_DEPTH = ContextVar("rx_registry_depth", default=0)
 RESTART_PROTOCOL = 2
+SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash"}
 IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 
 
@@ -276,7 +278,7 @@ def observe(record):
                 current["fresh"] = False
                 rx_state.write_record(current)
     return {"exists": True, "status": root, "last_exit": info.get("last_exit"),
-            "foreground": info.get("foreground"), "child": info.get("child")}
+            "foreground": info.get("foreground"), "child": info.get("child"), "ancestors": info.get("ancestors") or []}
 
 
 def state_of(observation):
@@ -293,7 +295,7 @@ def busy(record, observation):
         return False
     if first_turn_pending(record, observation):
         return True
-    return state_of(observation) == "working"
+    return state_of(observation) in ("working", "restarting")
 
 
 def restart_pending(record):
@@ -403,8 +405,11 @@ def deliver(record, text, restart_id=None):
         plan = record.get("restart_plan")
         if plan and (not restart_id or plan.get("id") != restart_id):
             return False
-        if restart_id and (not plan or plan.get("id") != restart_id or text != "/exit"):
-            raise RxError("blocked", "restart was cancelled")
+        if restart_id:
+            allowed = plan and plan.get("id") == restart_id and (text == "/exit" or (
+                plan.get("mode") == "shell" and plan.get("shell_starting") and text == plan.get("shell_command")))
+            if not allowed:
+                raise RxError("blocked", "restart was cancelled")
         payload = {"session_id": record["session_id"], "block_id": record["block_id"],
                    "event": {"type": "paste", "payload": {"text": text}}}
         api(record["session_id"], "block.event", payload)
@@ -529,7 +534,7 @@ def claude_session(pid):
     return value
 
 
-def claude_flags(pid):
+def claude_flags(pid, cwd=None):
     try:
         argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode().rstrip("\0").split("\0")
     except (OSError, UnicodeError):
@@ -537,17 +542,34 @@ def claude_flags(pid):
     if not argv or Path(argv[0]).name != "claude":
         raise RxError("blocked", "cannot identify the Claude command; restart refused")
     values = {"--agent"}
-    mutable = {"--model", "--effort", "--permission-mode", "--session-id", "--resume", "-r"}
+    mutable = {"--model", "--session-id", "--resume", "-r"}
     switches = {"--disable-slash-commands", "--brief"}
-    omitted = {"--continue", "-c", "--dangerously-skip-permissions"}
+    omitted = {"--continue", "-c"}
     flags = []
     index = 1
+    prompt_seen = False
     while index < len(argv):
         argument = argv[index]
         key, separator, value = argument.partition("=")
         if argument == "--":
             break
-        if key in values or key in mutable:
+        if key in ("--permission-mode", "--dangerously-skip-permissions"):
+            raise RxError("blocked", "cannot preserve a launch permission override exactly; restart refused")
+        if key == "--add-dir":
+            directories = [value] if separator and value else []
+            while index + 1 < len(argv) and not argv[index + 1].startswith("-"):
+                item = argv[index + 1]
+                path = Path(item).expanduser()
+                if not path.is_absolute():
+                    path = Path(cwd or os.getcwd()) / path
+                if directories and not prompt_seen and not path.is_dir():
+                    raise RxError("blocked", "ambiguous --add-dir arguments; restart refused")
+                directories.append(item)
+                index += 1
+            if not directories:
+                raise RxError("blocked", "incomplete --add-dir option; restart refused")
+            flags.extend(["--add-dir", *directories])
+        elif key in values or key in mutable:
             if not separator:
                 if index + 1 >= len(argv) or argv[index + 1].startswith("-"):
                     raise RxError("blocked", "incomplete Claude launch option; restart refused")
@@ -561,6 +583,8 @@ def claude_flags(pid):
             pass
         elif argument.startswith("-"):
             raise RxError("blocked", "unsupported Claude launch option; restart refused")
+        else:
+            prompt_seen = True
         index += 1
     return flags
 
@@ -590,6 +614,40 @@ def expire_restart(record):
     return record
 
 
+def interactive_shell(pid):
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode().rstrip("\0").split("\0")
+    except (OSError, UnicodeError):
+        return False
+    if not argv or Path(argv[0]).name.lstrip("-") not in SHELL_PROGRAMS:
+        return False
+    long_options = {"--login", "--noprofile", "--norc", "--posix", "--restricted", "--noediting"}
+    for argument in argv[1:]:
+        if argument.startswith("--"):
+            if argument not in long_options:
+                return False
+        elif not argument.startswith(("-", "+")) or "c" in argument[1:]:
+            return False
+    return True
+
+
+def restart_mode(observation, pid):
+    child = observation.get("child") or {}
+    if child.get("pid") == pid:
+        return "pane", None
+    if child.get("name") in SHELL_PROGRAMS and child.get("pid"):
+        if (any(item.get("pid") == child["pid"] for item in observation.get("ancestors") or [])
+                and interactive_shell(child["pid"])):
+            return "shell", child["pid"]
+    raise RxError("blocked", "pane must run Claude or a supported shell with Claude in the foreground")
+
+
+def restart_environment(record):
+    labels = record.get("labels") or {}
+    return ["env", "-u", "CLAUDE_CODE_CHILD_SESSION", f"RX_NAME={record['name']}",
+            f"RX_PARENT={record.get('parent') or ''}", f"RX_ROLE={labels.get('role', '')}"]
+
+
 def restart_plan(record, args, deadline):
     previous = None
     while True:
@@ -608,8 +666,7 @@ def restart_plan(record, args, deadline):
             return {"name": label(record), "skipped": f"unsupported app {app}; codex resume --last can select another session"}
         pid = (status.get("owner") or {}).get("pid")
         foreground = observation.get("foreground") or {}
-        if app == "claude-code" and (observation.get("child") or {}).get("pid") != pid:
-            raise RxError("blocked", "Claude must be the pane program; shell panes cannot restart")
+        mode, shell_pid = restart_mode(observation, pid) if app == "claude-code" else ("pane", None)
         safe = (app == "claude-code" and isinstance(pid, int) and pid > 0
                 and pid == foreground.get("pid") and restart_ready(current, observation))
         if safe and previous == pid:
@@ -618,26 +675,41 @@ def restart_plan(record, args, deadline):
             if not isinstance(cwd, str) or not Path(cwd).is_absolute():
                 raise RxError("blocked", "Claude has no session project directory")
             return {"id": uuid.uuid4().hex, "owner_pid": os.getpid(), "expires_at": time.time() + args.timeout + 5,
-                    "name": label(current), "old_block_id": current["block_id"], "cwd": cwd,
+                    "name": label(current), "mode": mode, "shell_pid": shell_pid, "allow_hypervisor": args.force,
+                    "old_block_id": current["block_id"], "cwd": cwd,
                     "old_pid": pid, "claude_session_id": session["sessionId"],
-                    "command": ["claude", *claude_flags(pid), "--resume", session["sessionId"]],
-                    "steps": ["/exit", "wait for Claude to exit", "verify a replacement pane", "update child parents"]}
+                    "command": ["claude", *claude_flags(pid, cwd), "--resume", session["sessionId"]],
+                    "steps": (["/exit", "wait for the original shell", "resume in the same block", "verify the Claude session"]
+                              if mode == "shell" else ["/exit", "wait for Claude to exit",
+                                                      "verify a replacement pane", "update child parents"])}
         if time.monotonic() >= deadline:
             raise RxError("timeout", f"{label(record)} not ready for restart ({state_of(observation)})")
         previous = pid if safe else None
         time.sleep(min(1, max(0, deadline - time.monotonic())))
 
 
-def arm_restart(record, plan):
+def arm_restart(record, plan, deadline=None):
     with registry_guard():
         current = rx_state.read_record(record["block_id"]) or record
         current["restart_plan"] = plan
         rx_state.write_record(current)
+    time.sleep(1)
+    with registry_guard():
+        current = active_restart(record, plan)
+        if deadline is not None and time.monotonic() >= deadline:
+            current.pop("restart_plan", None)
+            rx_state.write_record(current)
+            raise RxError("timeout", "target did not settle before the restart timeout")
         observation = observe(current)
         pid = ((observation.get("status") or {}).get("owner") or {}).get("pid")
         session = claude_session(pid) if pid == plan["old_pid"] else {}
-        if (pid != plan["old_pid"] or (observation.get("child") or {}).get("pid") != pid
+        try:
+            mode, shell_pid = restart_mode(observation, pid)
+        except RxError:
+            mode, shell_pid = None, None
+        if (pid != plan["old_pid"] or mode != plan.get("mode", "pane") or shell_pid != plan.get("shell_pid")
                 or session.get("sessionId") != plan["claude_session_id"] or session.get("cwd") != plan["cwd"]
+                or ((current.get("labels") or {}).get("role") == "hypervisor" and not plan.get("allow_hypervisor"))
                 or not restart_ready(current, observation)):
             current.pop("restart_plan", None)
             rx_state.write_record(current)
@@ -646,12 +718,26 @@ def arm_restart(record, plan):
         return True
 
 
+def shell_returned(observation, plan):
+    return (observation["exists"] and not observation.get("last_exit")
+            and (observation.get("child") or {}).get("name") in SHELL_PROGRAMS
+            and (observation.get("foreground") or {}).get("name") in SHELL_PROGRAMS
+            and (observation.get("foreground") or {}).get("pid") == plan.get("shell_pid")
+            and (observation.get("child") or {}).get("pid") == plan.get("shell_pid"))
+
+
 def wait_restart_exit(record, plan, deadline):
     while True:
-        active_restart(record, plan)
-        observation = observe(record)
-        if not pid_alive(plan["old_pid"]) and (not observation["exists"] or observation.get("last_exit")):
+        current = active_restart(record, plan)
+        if plan.get("mode") == "shell" and current["restart_plan"].get("shell_starting"):
             return
+        observation = observe(current)
+        if not pid_alive(plan["old_pid"]):
+            if plan.get("mode") == "shell":
+                if shell_returned(observation, plan):
+                    return
+            elif not observation["exists"] or observation.get("last_exit"):
+                return
         if time.monotonic() >= deadline:
             raise RxError("timeout", f"{label(record)} did not exit; restart can be cancelled")
         time.sleep(0.25)
@@ -661,6 +747,8 @@ def wait_restart_exit(record, plan, deadline):
 def discard_restart_candidate(record, plan):
     current = active_restart(record, plan)
     saved = current["restart_plan"]
+    if saved.get("mode") == "shell":
+        return
     candidate_id = saved.get("candidate_block_id")
     candidate = rx_state.read_record(candidate_id) if candidate_id else None
     if candidate:
@@ -674,16 +762,34 @@ def discard_restart_candidate(record, plan):
 
 
 @registry_guard()
+def resume_restart_shell(record, plan):
+    current = active_restart(record, plan)
+    saved = current["restart_plan"]
+    if saved.get("shell_starting"):
+        return current
+    observation = observe(current)
+    if (not shell_returned(observation, plan) or not interactive_shell(plan["shell_pid"])
+            or pid_alive(plan["old_pid"])):
+        raise RxError("blocked", "the original shell is not ready for resume")
+    command = "hash -r; cd -- " + shlex.quote(plan["cwd"]) + " && " + shlex.join([
+        *restart_environment(current), *plan["command"]])
+    saved.update(shell_starting=True, shell_command=command)
+    rx_state.write_record(current)
+    deliver(current, command, restart_id=plan["id"])
+    return current
+
+
+@registry_guard()
 def replace_restart_pane(record, plan):
     current = active_restart(record, plan)
+    if plan.get("mode") == "shell":
+        return resume_restart_shell(current, plan)
     existing = current["restart_plan"].get("candidate_block_id")
     if existing:
         candidate = rx_state.read_record(existing)
         if candidate:
             return candidate
-    labels = current.get("labels") or {}
-    parent = current.get("parent") or ""
-    environment = ["env", f"RX_NAME={current['name']}", f"RX_PARENT={parent}", f"RX_ROLE={labels.get('role', '')}"]
+    environment = restart_environment(current)
     created = rex_json("run", "-s", current["session_id"], "--label", current["name"], "-c", plan["cwd"],
                        "--focus=false", "--json", "--", *environment, *plan["command"])
     saved = {**current["restart_plan"], "candidate_block_id": created["block_ids"][0]}
@@ -706,6 +812,12 @@ def commit_restart(record, plan, candidate, pid):
     current = active_restart(record, plan)
     if claude_session(pid)["sessionId"] != plan["claude_session_id"]:
         raise RxError("blocked", "replacement resumed a different Claude session")
+    if plan.get("mode") == "shell":
+        current.pop("restart_plan", None)
+        current.pop("last_state", None)
+        current.update(fresh=True, created_at=now())
+        rx_state.write_record(current)
+        return [child["block_id"] for child in rx_state.records() if child.get("parent") == current["block_id"]]
     candidate = rx_state.read_record(candidate["block_id"])
     if not candidate or (candidate.get("restart_plan") or {}).get("id") != plan["id"]:
         raise RxError("blocked", "restart candidate was cancelled")
@@ -740,7 +852,8 @@ def verify_restart(record, plan, candidate, deadline):
                 session = None
             if session:
                 children = commit_restart(record, plan, candidate, pid)
-                return {**plan, "restarted": True, "new_block_id": candidate["block_id"], "new_pid": pid,
+                return {**plan, "restarted": True, "in_place": plan.get("mode") == "shell",
+                        "new_block_id": candidate["block_id"], "new_pid": pid,
                         "children": children, "foreground": observation.get("foreground")}
         if not observation["exists"] or observation.get("last_exit"):
             raise RxError("finished", "replacement failed to start; retry or cancel the saved plan")
@@ -760,7 +873,7 @@ def restart_locked(record, args):
             if args.dry_run:
                 return {**plan, "dry_run": True}
             current = rx_state.read_record(record["block_id"]) or record
-            if current.get("restart_plan") or arm_restart(current, plan):
+            if current.get("restart_plan") or arm_restart(current, plan, deadline):
                 break
             if time.monotonic() >= deadline:
                 raise RxError("timeout", "target changed state before restart")
@@ -1021,15 +1134,25 @@ def outcome(record, observation, reason):
             "last_exit": observation.get("last_exit"), "exists": observation["exists"]}
 
 
+def wait_observation(record):
+    record = follow_record(record)
+    if restart_pending(record):
+        return record, {"exists": True, "status": {"state": "restarting"}, "last_exit": None}
+    return record, observe(record)
+
+
 def wait_one(record, args):
     deadline = time.monotonic() + args.timeout
-    baseline = capture(record).count(args.output) if args.output else 0
+    baseline = None
     while True:
-        observation = observe(record)
+        record, observation = wait_observation(record)
         if not observation["exists"] or observation.get("last_exit"):
             return outcome(record, observation, "exit"), 0
-        if args.output:
-            if capture(record).count(args.output) > baseline:
+        if args.output and state_of(observation) != "restarting":
+            count = capture(record).count(args.output)
+            if baseline is None:
+                baseline = count
+            elif count > baseline:
                 return outcome(record, observation, "output"), 0
         elif state_of(observation) in STOPPED and not first_turn_pending(record, observation):
             return outcome(record, observation, "status"), 0
@@ -1049,11 +1172,11 @@ def wait_children(args):
     deadline = time.monotonic() + args.timeout
     watched = None
     while True:
-        observed = [(record, observe(record)) for record in children]
-        working = {record["block_id"] for record, observation in observed if busy(record, observation)}
-        news = [outcome(record, observation, "status") for record, observation in observed
+        observed = [(original, *wait_observation(original)) for original in children]
+        working = {original["block_id"] for original, record, observation in observed if busy(record, observation)}
+        news = [outcome(record, observation, "status") for _, record, observation in observed
                 if state_of(observation) in NEWS or not observation["exists"]]
-        report = [outcome(record, observation, "status") for record, observation in observed]
+        report = [outcome(record, observation, "status") for _, record, observation in observed]
         if args.children == "all" and not working:
             return {"reason": "stopped", "children": report}, 0
         if args.children == "any":
@@ -1112,6 +1235,25 @@ def command_kill(args):
     return 0
 
 
+def remove_record_links(record):
+    records = rx_state.records()
+    removed = {record["block_id"]}
+    while True:
+        linked = {item["block_id"] for item in records if item.get("replacement_block_id") in removed}
+        if linked <= removed:
+            break
+        removed.update(linked)
+    for item in records:
+        if item["block_id"] not in removed:
+            continue
+        if any(child.get("parent") == item["block_id"] for child in records):
+            item.pop("replacement_block_id", None)
+            item.update(state="finished", finished_at=now(), exit={"removed": True})
+            rx_state.write_record(item)
+        else:
+            rx_state.delete_record(item["block_id"])
+
+
 def command_rm(args):
     with registry_guard():
         record = cancel_restart(resolve(args.target))
@@ -1119,11 +1261,7 @@ def command_rm(args):
             observation = observe(record)
             if observation["exists"] and not observation.get("last_exit"):
                 raise RxError("live", f"{label(record)} is still running: rx kill it first")
-        if any(child.get("parent") == record["block_id"] for child in rx_state.records()):
-            record.update(state="finished", finished_at=now(), exit={"removed": True})
-            rx_state.write_record(record)
-        else:
-            rx_state.delete_record(record["block_id"])
+        remove_record_links(record)
         if record.get("own_session"):
             close_empty_session(record["session_id"])
     print_json({"name": label(record), "removed": True})

@@ -500,7 +500,7 @@ class RestartTests(Base):
         old = self.observation()
         with patch.object(rx, "observe", return_value=old), patch.object(rx, "capture", return_value="❯ "), \
                 patch.object(rx, "deliver") as deliver, patch.object(rx.os, "kill"), \
-                patch.object(rx.time, "monotonic", side_effect=[0, 0, 0, 2]), patch.object(rx, "rex_json") as create:
+                patch.object(rx.time, "monotonic", side_effect=[0, 0, 0, 0, 2]), patch.object(rx, "rex_json") as create:
             with self.assertRaises(rx.RxError) as caught:
                 rx.restart_one(self.child, self.args("--timeout", "1"))
         self.assertEqual(caught.exception.kind, "timeout")
@@ -831,7 +831,7 @@ class RestartReviewTests(Base):
         self.assertFalse(rx.is_live(state.read_record(CHILD)))
 
     def test_f6_unknown_access_flags_refuse_before_exit(self):
-        for option in ("--add-dir", "--settings", "--allowedTools", "--disallowedTools", "--mcp-config",
+        for option in ("--settings", "--allowedTools", "--disallowedTools", "--mcp-config",
                        "--strict-mcp-config", "--append-system-prompt"):
             with self.subTest(option=option), patch.object(Path, "read_bytes", return_value=f"claude\\0{option}\\0value".replace("\\0", "\0").encode()), \
                     patch.object(rx, "observe", return_value=self.observation()), patch.object(rx, "deliver") as deliver:
@@ -889,7 +889,7 @@ class RestartReviewTests(Base):
         with patch.object(rx, "observe", return_value=observation), patch.object(rx, "deliver") as deliver:
             with self.assertRaises(rx.RxError) as caught:
                 rx.restart_one(self.source, self.args())
-        self.assertIn("pane program", str(caught.exception))
+        self.assertIn("supported shell", str(caught.exception))
         deliver.assert_not_called()
         self.assertEqual(self.closed, [])
 
@@ -946,8 +946,8 @@ class RestartReviewTests(Base):
         self.assertTrue(any(item.get("skipped") for item in targets))
         self.assertFalse(any(item.get("error") for item in targets))
 
-    def test_l4_mutable_startup_values_do_not_override_resume(self):
-        argv = b"claude\0--model\0old-model\0--effort\0low\0--permission-mode\0plan\0--dangerously-skip-permissions\0"
+    def test_l4_startup_model_does_not_override_resume(self):
+        argv = b"claude\0--model\0old-model\0"
         with patch.object(Path, "read_bytes", return_value=argv), patch.object(rx, "observe", return_value=self.observation()):
             plan = rx.restart_plan(self.source, self.args(), rx.time.monotonic() + 10)
         self.assertEqual(plan["command"], ["claude", "--resume", "exact-session"])
@@ -966,10 +966,209 @@ class RestartReviewTests(Base):
                 rx.restart_one(self.source, self.args())
         deliver.assert_not_called()
 
+    def test_n1_plan_waits_unlocked_before_the_final_check(self):
+        paused = []
+
+        def sleep(seconds):
+            self.assertGreaterEqual(seconds, 1)
+            self.assertIn("restart_plan", state.read_record(CHILD))
+            self.assertEqual(rx.REGISTRY_DEPTH.get(), 0)
+            with (state.state_home() / "rx/registry.lock").open("a") as stream:
+                rx.fcntl.flock(stream, rx.fcntl.LOCK_EX | rx.fcntl.LOCK_NB)
+            paused.append(True)
+
+        def observe(item):
+            self.assertTrue(paused)
+            self.assertGreater(rx.REGISTRY_DEPTH.get(), 0)
+            return self.observation("working")
+
+        with patch.object(rx.time, "sleep", side_effect=sleep), patch.object(rx, "observe", side_effect=observe), \
+                patch.object(rx, "deliver") as deliver:
+            self.assertFalse(rx.arm_restart(self.source, self.plan))
+        deliver.assert_not_called()
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+
+    def test_n1_expired_deadline_during_settle_sends_no_exit(self):
+        with patch.object(rx, "deliver") as deliver:
+            with self.assertRaises(rx.RxError) as caught:
+                rx.arm_restart(self.source, self.plan, deadline=0)
+        self.assertEqual(caught.exception.kind, "timeout")
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+        deliver.assert_not_called()
+
+    def test_n2_permission_overrides_refuse_before_exit(self):
+        for option in (b"--permission-mode\0plan", b"--permission-mode=acceptEdits", b"--dangerously-skip-permissions"):
+            with self.subTest(option=option), patch.object(Path, "read_bytes", return_value=b"claude\0" + option), \
+                    patch.object(rx, "observe", return_value=self.observation()), patch.object(rx, "deliver") as deliver:
+                with self.assertRaises(rx.RxError) as caught:
+                    rx.restart_one(self.source, self.args())
+            self.assertIn("permission override", str(caught.exception))
+            deliver.assert_not_called()
+            self.assertNotIn("restart_plan", state.read_record(CHILD))
+
+    def test_n3_replacement_environment_removes_the_child_marker(self):
+        environment = {**os.environ, "CLAUDE_CODE_CHILD_SESSION": "1"}
+        result = subprocess.run([*rx.restart_environment(self.source), sys.executable, "-c",
+                                 "import os; print('CLAUDE_CODE_CHILD_SESSION' in os.environ)"],
+                                env=environment, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "False")
+        self.save_plan()
+        rx.replace_restart_pane(self.source, self.plan)
+        command = self.create.call_args.args
+        start = command.index("env")
+        self.assertEqual(command[start:start + 3], ("env", "-u", "CLAUDE_CODE_CHILD_SESSION"))
+
+    def test_n4_rm_removes_older_replacement_links(self):
+        old, middle, current = "block:older", "block:middle", "block:newer"
+        self.save(record(old, "gone", state="finished", replacement_block_id=middle),
+                  record(middle, "gone", state="finished", replacement_block_id=current),
+                  record(current, "gone", state="finished"))
+        with patch.object(sys, "stdout", StringIO()):
+            rx.command_rm(SimpleNamespace(target="gone"))
+        for block_id in (old, middle, current):
+            self.assertIsNone(state.read_record(block_id))
+        for command in ("get", "rm"):
+            with self.subTest(command=command):
+                args = rx.parser().parse_args([command, "gone"])
+                with self.assertRaises(rx.RxError) as caught:
+                    args.func(args)
+                self.assertEqual(caught.exception.kind, "not_found")
+                self.assertNotIn("replacement record is missing", str(caught.exception))
+
+    def test_n5_wait_reports_a_plan_as_restarting(self):
+        self.save_plan()
+        with patch.object(rx.time, "monotonic", side_effect=[0, 2]), patch.object(rx, "observe") as observe:
+            result, code = rx.wait_one(self.source, SimpleNamespace(timeout=1, interval=1, output=None))
+        self.assertEqual((code, result["status"], result["exists"]), (124, "restarting", True))
+        self.assertNotEqual(result["reason"], "exit")
+        observe.assert_not_called()
+        for mode in ("any", "all"):
+            with self.subTest(mode=mode), patch.object(rx.time, "monotonic", side_effect=[0, 2]):
+                result, code = rx.wait_children(SimpleNamespace(timeout=1, interval=1, children=mode))
+            self.assertEqual((code, result["children"][0]["status"]), (124, "restarting"))
+            self.assertTrue(result["children"][0]["exists"])
+
+    def test_n5_child_block_change_does_not_report_exit_news(self):
+        self.save_plan()
+
+        def complete(_seconds):
+            current = state.read_record(CHILD)
+            current.pop("restart_plan", None)
+            current.update(state="finished", replacement_block_id=REPLACEMENT)
+            self.save(current, record(REPLACEMENT, "owner", parent=PARENT, fresh=True, created_at=rx.now()))
+
+        with patch.object(rx.time, "monotonic", side_effect=[0, 0, 2]), \
+                patch.object(rx.time, "sleep", side_effect=complete), \
+                patch.object(rx, "observe", return_value=self.observation("working", pid=43)):
+            result, code = rx.wait_children(SimpleNamespace(timeout=1, interval=1, children="any"))
+        self.assertEqual((code, result["reason"]), (124, "timeout"))
+        self.assertEqual(result["children"][0]["status"], "working")
+
+    def test_n6_shell_restart_keeps_the_block_and_child_links(self):
+        self.source.update(program="bash", window_id="window:old")
+        self.save(self.source)
+        state_before = state.read_record(CHILD)
+        progress = {"old_alive": True, "resumed": False}
+        commands = []
+
+        def observe(item):
+            if progress["old_alive"]:
+                value = self.observation()
+            elif progress["resumed"]:
+                value = self.observation(pid=43)
+            else:
+                value = seen(pid=7)
+                value["foreground"]["name"] = "bash"
+            value["child"] = {"pid": 7, "name": "bash"}
+            value["ancestors"] = [{"pid": 7, "name": "bash"}]
+            return value
+
+        def deliver(item, text, **kwargs):
+            commands.append(text)
+            if text == "/exit":
+                progress["old_alive"] = False
+            else:
+                self.assertIn("env -u CLAUDE_CODE_CHILD_SESSION", text)
+                self.assertIn("--add-dir /tmp --resume exact-session", text)
+                self.assertFalse(progress["old_alive"])
+                progress["resumed"] = True
+            return True
+
+        argv = b"claude\0--model\0haiku\0original prompt\0--add-dir\0/tmp\0"
+        with patch.object(Path, "read_bytes", return_value=argv), patch.object(rx, "observe", side_effect=observe), \
+                patch.object(rx, "interactive_shell", return_value=True), \
+                patch.object(rx, "deliver", side_effect=deliver), \
+                patch.object(rx, "pid_alive", side_effect=lambda pid: progress["old_alive"] if pid == 42 else True):
+            result = rx.restart_one(self.source, self.args())
+        self.assertTrue(result["in_place"])
+        self.assertEqual((result["old_block_id"], result["new_block_id"]), (CHILD, CHILD))
+        self.assertEqual((result["old_pid"], result["new_pid"]), (42, 43))
+        self.assertEqual(len(commands), 2)
+        self.create.assert_not_called()
+        self.assertEqual(self.closed, [])
+        after = state.read_record(CHILD)
+        for key in ("name", "labels", "parent", "notify", "window_id", "program"):
+            self.assertEqual(after[key], state_before[key])
+        self.assertNotIn("restart_plan", after)
+        self.assertNotIn("replacement_block_id", after)
+        self.assertEqual(state.read_record(OTHER)["parent"], CHILD)
+        self.assertEqual(rx.resolve(CHILD)["block_id"], CHILD)
+
+    def test_n6_cancel_or_failure_never_closes_the_shell(self):
+        plan = self.save_plan(mode="shell", shell_pid=7, shell_starting=True)
+        rx.discard_restart_candidate(self.source, plan)
+        self.assertEqual(self.closed, [])
+        rx.cancel_restart(self.source)
+        self.assertEqual(self.closed, [])
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+
+    def test_n6_waits_for_the_original_shell_before_typing(self):
+        plan = self.save_plan(mode="shell", shell_pid=7)
+        value = self.observation("working", pid=99)
+        value["child"] = {"pid": 7, "name": "bash"}
+        with patch.object(rx, "observe", return_value=value), patch.object(rx, "pid_alive", return_value=False), \
+                patch.object(rx, "deliver") as deliver:
+            with self.assertRaises(rx.RxError):
+                rx.resume_restart_shell(self.source, plan)
+        deliver.assert_not_called()
+        self.assertEqual(self.closed, [])
+
+    def test_n6_shell_scripts_cannot_receive_the_resume_command(self):
+        for argv in (b"bash\0-c\0claude; read next", b"bash\0script.sh", b"bash\0-ic\0claude; read next"):
+            with self.subTest(argv=argv), patch.object(Path, "read_bytes", return_value=argv):
+                self.assertFalse(rx.interactive_shell(7))
+        with patch.object(Path, "read_bytes", return_value=b"bash\0--noprofile\0--norc\0-i"):
+            self.assertTrue(rx.interactive_shell(7))
+
+    def test_n6_same_pid_with_another_program_is_not_a_shell_return(self):
+        value = seen(pid=7)
+        value["child"] = {"pid": 7, "name": "python3"}
+        value["foreground"]["name"] = "python3"
+        self.assertFalse(rx.shell_returned(value, {"shell_pid": 7}))
+
+    def test_n6_add_dir_keeps_each_unambiguous_directory(self):
+        argv = b"claude\0prompt\0--add-dir\0/tmp\0/var/tmp\0--add-dir=/tmp\0"
+        with patch.object(Path, "read_bytes", return_value=argv):
+            self.assertEqual(rx.claude_flags(42), ["--add-dir", "/tmp", "/var/tmp", "--add-dir", "/tmp"])
+
+    def test_n7_fresh_grace_holds_unknown_startup_status(self):
+        self.source.update(fresh=True, created_at=rx.now())
+        self.save(self.source)
+        with patch.object(rx, "observe", return_value=seen()):
+            self.assertFalse(rx.ready(self.source)[0])
+        self.assertTrue(rx.busy(self.source, seen()))
+        self.assertFalse(rx.restart_ready(self.source, self.observation()))
+        self.source["created_at"] = "2000-01-01T00:00:00+00:00"
+        self.save(self.source)
+        with patch.object(rx, "observe", return_value=seen()):
+            self.assertTrue(rx.ready(self.source)[0])
+
+
 
 class ClaudeFlagsTests(unittest.TestCase):
     def test_only_selected_flags_are_copied(self):
-        argv = b"claude\0--model\0haiku\0--effort=low\0--permission-mode\0plan\0--resume\0old\0initial prompt\0"
+        argv = b"claude\0--model\0haiku\0--resume\0old\0initial prompt\0"
         with patch.object(Path, "read_bytes", return_value=argv):
             self.assertEqual(rx.claude_flags(42), [])
 
