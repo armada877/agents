@@ -414,13 +414,13 @@ def tagged(record, text, raw):
     return f'<rx from="{sender}"{reach}>{text}</rx>'
 
 
-def deliver(record, text, restart_id=None):
+def deliver(record, text, restart_id=None, allow_shell=False):
     with registry_guard():
         record = follow_record(record)
         plan = record.get("restart_plan")
         if plan and (not restart_id or plan.get("id") != restart_id):
             return False
-        if not restart_id and not accepts_agent_input(record):
+        if not restart_id and not allow_shell and not accepts_agent_input(record):
             return False
         if restart_id:
             allowed = plan and plan.get("id") == restart_id and (text == "/exit" or (
@@ -435,12 +435,18 @@ def deliver(record, text, restart_id=None):
         return True
 
 
-def send_when_ready(record, text, force, timeout, interval, wait_blocked=False):
+def send_when_ready(record, text, force, timeout, interval, wait_blocked=False, allow_shell=False):
     deadline = time.monotonic() + timeout
     previous = False
     previous_block = None
     while True:
         record = follow_record(record)
+        if allow_shell:
+            with registry_guard():
+                record = follow_record(record)
+                plan = record.get("restart_plan") or {}
+                if plan.get("mode") == "shell" and plan.get("shell_failed") and not pid_alive(plan["old_pid"]):
+                    record = cancel_restart(record)
         if record["block_id"] != previous_block:
             previous = False
         previous_block = record["block_id"]
@@ -452,7 +458,7 @@ def send_when_ready(record, text, force, timeout, interval, wait_blocked=False):
                 record = follow_record(record)
                 checked, latest = ready(record)
                 if not restart_pending(record) and (force or checked):
-                    if deliver(record, text) is not False:
+                    if (deliver(record, text, allow_shell=True) if allow_shell else deliver(record, text)) is not False:
                         return
         if time.monotonic() >= deadline:
             raise RxError("timeout", f"{label(record)} not ready ({state_of(observation)})")
@@ -638,14 +644,14 @@ def interactive_shell(pid):
         argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode().rstrip("\0").split("\0")
     except (OSError, UnicodeError):
         return False
-    if not argv or Path(argv[0]).name.lstrip("-") not in SHELL_PROGRAMS:
+    if not argv or Path(argv[0]).name.lstrip("-") not in {"bash", "zsh"}:
         return False
-    long_options = {"--login", "--noprofile", "--norc", "--posix", "--restricted", "--noediting"}
+    long_options = {"--login", "--noprofile", "--norc", "--posix", "--restricted"}
     for argument in argv[1:]:
         if argument.startswith("--"):
             if argument not in long_options:
                 return False
-        elif not argument.startswith(("-", "+")) or "c" in argument[1:]:
+        elif not argument.startswith("-") or "c" in argument[1:]:
             return False
     return True
 
@@ -658,7 +664,7 @@ def process_parent(pid):
         return None
 
 
-def restart_mode(observation, pid):
+def restart_mode(record, observation, pid):
     child = observation.get("child") or {}
     if child.get("pid") == pid:
         return "pane", None
@@ -667,6 +673,9 @@ def restart_mode(observation, pid):
                 and interactive_shell(child["pid"])):
             if process_parent(pid) != child["pid"]:
                 raise RxError("blocked", "Claude must be a direct child of the pane shell; nested shells cannot restart")
+            modes = rex_json("block", "call", "-s", record["session_id"], "-b", record["block_id"], "modes")
+            if not any(item.get("name") == "bracketed_paste" and item.get("set") for item in modes.get("modes") or []):
+                raise RxError("blocked", "shell restart requires bracketed paste before Claude exits")
             return "shell", child["pid"]
     raise RxError("blocked", "pane must run Claude or a supported shell with Claude in the foreground")
 
@@ -695,7 +704,7 @@ def restart_plan(record, args, deadline):
             return {"name": label(record), "skipped": f"unsupported app {app}; codex resume --last can select another session"}
         pid = (status.get("owner") or {}).get("pid")
         foreground = observation.get("foreground") or {}
-        mode, shell_pid = restart_mode(observation, pid) if app == "claude-code" else ("pane", None)
+        mode, shell_pid = restart_mode(current, observation, pid) if app == "claude-code" else ("pane", None)
         safe = (app == "claude-code" and isinstance(pid, int) and pid > 0
                 and pid == foreground.get("pid") and restart_ready(current, observation))
         if safe and previous == pid:
@@ -735,7 +744,7 @@ def arm_restart(record, plan, deadline=None):
         pid = ((observation.get("status") or {}).get("owner") or {}).get("pid")
         session = claude_session(pid) if pid == plan["old_pid"] else {}
         try:
-            mode, shell_pid = restart_mode(observation, pid)
+            mode, shell_pid = restart_mode(current, observation, pid)
         except RxError:
             mode, shell_pid = None, None
         if (pid != plan["old_pid"] or mode != plan.get("mode", "pane") or shell_pid != plan.get("shell_pid")
@@ -842,9 +851,11 @@ def resume_restart_shell(record, plan):
     if pid_alive(plan["old_pid"]) or not shell_prompt_ready(current, plan, observation):
         raise RxError("blocked", "the original shell is not at a verified prompt; no resume command was sent")
     command = shell_resume_command(current, plan)
+    saved.pop("shell_failed", None)
     saved.update(shell_starting=True, shell_started_at=time.time(), shell_command=command)
     current["expected_app"] = "claude-code"
     rx_state.write_record(current)
+    rex("block", "send-key", "-s", current["session_id"], "-b", current["block_id"], "ctrl+e")
     rex("block", "send-key", "-s", current["session_id"], "-b", current["block_id"], "ctrl+u")
     deliver(current, command, restart_id=plan["id"])
     return current
@@ -886,6 +897,7 @@ def commit_restart(record, plan, candidate, pid):
     if plan.get("mode") == "shell":
         current.pop("restart_plan", None)
         current.pop("last_state", None)
+        current.pop("expected_app", None)
         current.update(fresh=True, created_at=now())
         rx_state.write_record(current)
         return [child["block_id"] for child in rx_state.records() if child.get("parent") == current["block_id"]]
@@ -896,6 +908,7 @@ def commit_restart(record, plan, candidate, pid):
         if key in current:
             candidate[key] = current[key]
     candidate.pop("restart_plan", None)
+    candidate.pop("expected_app", None)
     candidate.update(state="live", fresh=True)
     rx_state.write_record(candidate)
     children = []
@@ -967,7 +980,11 @@ def restart_locked(record, args):
                     if pid_alive(plan["old_pid"]):
                         current.pop("restart_plan", None)
                         rx_state.write_record(current)
-        if isinstance(error, RxError) and plan and plan.get("mode") == "shell":
+                    elif plan.get("mode") == "shell":
+                        current["restart_plan"]["shell_failed"] = True
+                        rx_state.write_record(current)
+        if (isinstance(error, RxError) and plan and plan.get("mode") == "shell"
+                and not pid_alive(plan["old_pid"])):
             current = rx_state.read_record(record["block_id"]) or record
             error.details["resume_command"] = shell_resume_command(current, plan)
         raise
@@ -1055,7 +1072,8 @@ def command_restart(args):
             raise RxError("usage", "--cancel needs NAME and cannot use --idle or --dry-run")
         current = resolve(args.target)
         plan = current.get("restart_plan") or {}
-        recovery = shell_resume_command(current, plan) if plan.get("mode") == "shell" else None
+        recovery = (shell_resume_command(current, plan)
+                    if plan.get("mode") == "shell" and not pid_alive(plan["old_pid"]) else None)
         record = cancel_restart(current)
         ensure_watcher()
         result = {"name": label(record), "cancelled": True}
@@ -1190,7 +1208,7 @@ def log_send_failure(args, error):
 def deliver_when_ready(args):
     record = resolve(args.target)
     send_when_ready(record, tagged(record, args.text, args.raw), args.force, send_timeout(args), args.interval,
-                    args.wait_blocked)
+                    args.wait_blocked, allow_shell=args.raw and args.force)
     return 0
 
 

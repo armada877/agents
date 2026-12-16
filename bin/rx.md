@@ -160,10 +160,12 @@ The foreground directory can belong to a tool or subdirectory and cannot select 
 Rex uses its login environment, so PATH selects the current mise version.
 The command uses `env -u CLAUDE_CODE_CHILD_SESSION` so Claude can save its transcript. `[test: bin/test-rx]`
 
+Shell restart supports Bash and Zsh with line editing.
+It refuses `--noediting`, shells without a supported editor, and missing bracketed paste before `/exit`.
 For a shell, the helper waits for the old Claude PID to exit and the original shell to return.
 It checks terminal input modes, bracketed paste, the primary screen, and a visible shell prompt.
 If these checks fail, it sends no resume text or keys.
-It sends Ctrl-U to clear unfinished input before the paste.
+It sends Ctrl-E, then Ctrl-U, to clear the full input line before the paste.
 It clears the shell command cache, enters the session project directory, and types the exact resume command.
 It unsets `CLAUDE_CODE_CHILD_SESSION` for that command.
 The block, shell, window, and child links stay in place.
@@ -219,17 +221,20 @@ A failed candidate leaves the old record and children intact for a retry.
 Read the failure, then retry `rx restart NAME` to use the saved session ID.
 If a shell resume returns to the verified prompt without starting Claude, the helper clears the attempt flag.
 The next retry types the command again. It does not repeat a command while a new Claude process is running.
-Shell errors include `resume_command` for manual recovery.
+Shell errors include `resume_command` for manual recovery only after the old Claude PID ends.
 A live old process loses its plan after a failed attempt.
 If the helper dies, watching or sending clears its expired plan while the old process still lives.
 This restores normal watching and lets a retry make new safe checks. `[test: bin/test-rx]`
 
 Use `rx restart NAME --cancel` to remove a saved plan and close its unfinished candidate.
-For a shell, cancellation prints `resume_command` and leaves the shell open.
+Shell cancellation leaves the shell open.
+It prints `resume_command` only after the old Claude PID ends.
 Wait for its prompt before using that command manually.
-Messages stay blocked while the known Claude agent is absent, including after cancellation.
-Neither `--raw` nor `--force` sends a message into that bare shell.
-Use Rex directly for a deliberate shell command after you confirm its prompt.
+After failure or cancellation, ordinary messages stay blocked while Claude is absent.
+Use `rx send --raw --force NAME COMMAND` for deliberate recovery after you confirm the shell prompt.
+This command cancels a failed shell plan before it sends the text.
+An active restart still blocks all sends.
+A successful restart removes the temporary input guard. `[test: bin/test-rx]`
 Cancellation restores normal exit and orphan handling.
 If the old parent has exited, normal orphan handling can close its children.
 `rx kill`, `rx rm`, and orphan cleanup also cancel plans, so a later retry cannot revive an ended agent.
