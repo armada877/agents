@@ -10,14 +10,26 @@ rx-codex -m <model> --add-dir <report folder> "<first prompt>"
 ## Behavior
 
 - Run it in the worktree. It reads the Git folders of the current folder.
-- It refuses `-C` and `--cd`, with exit code 2.
-- It passes each other argument to `codex` unchanged.
-- It always sets `approval_policy="never"`. The worker cannot ask to run a
-  command outside the sandbox.
 - In a linked worktree, it adds the permission profile `rx-worker`.
 - In other folders, it adds no profile. The sandbox settings of the user apply.
-- Do not add `-s` or `--sandbox` in a linked worktree. Codex refuses both a
-  sandbox mode and a permission profile.
+- It always sets `approval_policy="never"`. The worker cannot ask to run a
+  command outside the sandbox.
+
+## Arguments
+
+`rx-codex` accepts only these arguments. It passes them to `codex` unchanged.
+
+| Argument | Limit |
+|---|---|
+| `-m`, `--model` | None |
+| `-c`, `--config` | Only the keys `model`, `model_reasoning_effort`, and `notify` |
+| `--add-dir` | In a linked worktree, it must not hold or be in the repository `.git` |
+| One prompt | It must contain a space, so that it is not a Codex command |
+| `--` and the text after it | None |
+
+It refuses each other argument with exit code 2. A list of refused options can
+miss a new Codex option that gives more access. The `notify` program runs
+outside the sandbox. The caller selects it, not the worker.
 
 ## Profile
 

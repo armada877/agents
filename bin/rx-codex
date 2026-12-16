@@ -8,6 +8,13 @@ import sys
 
 PROFILE = "rx-worker"
 APPROVAL_ARGS = ["-c", 'approval_policy="never"']
+ALIASES = {"-m": "--model", "-c": "--config"}
+ALLOWED_OPTIONS = ("--model", "--config", "--add-dir")
+ALLOWED_KEYS = ("model", "model_reasoning_effort", "notify")
+
+
+class Refused(Exception):
+    pass
 
 
 def git_folders():
@@ -25,24 +32,71 @@ def permissions(git_dir, common_dir):
     return f'permissions.{PROFILE}={{extends=":workspace",filesystem={{{entries}}}}}'
 
 
-def profile_args():
-    folders = git_folders()
-    if folders is None or os.path.realpath(folders[0]) == os.path.realpath(folders[1]):
+def is_linked_worktree(folders):
+    return folders is not None and os.path.realpath(folders[0]) != os.path.realpath(folders[1])
+
+
+def profile_args(folders):
+    if not is_linked_worktree(folders):
         return []
     return ["-c", f"default_permissions={json.dumps(PROFILE)}", "-c", permissions(*folders)]
 
 
-def changes_folder(args):
-    options = args[:args.index("--")] if "--" in args else args
-    return any(arg == "--cd" or arg.startswith(("--cd=", "-C")) for arg in options)
+def split_option(arg):
+    if arg.startswith("--"):
+        name, equals, value = arg.partition("=")
+        return name, value if equals else None
+    value = arg[2:]
+    return arg[:2], value.removeprefix("=") if value else None
+
+
+def checked_options(args):
+    options = []
+    prompts = 0
+    rest = iter(args)
+    for arg in rest:
+        if arg == "--":
+            break
+        if not arg.startswith("-"):
+            prompts += 1
+            if prompts > 1 or not any(character.isspace() for character in arg):
+                raise Refused(f"{arg!r} is not a prompt. Codex commands are not permitted")
+            continue
+        name, value = split_option(arg)
+        option = ALIASES.get(name, name)
+        if option not in ALLOWED_OPTIONS:
+            raise Refused(f"the option {name} is not permitted")
+        if value is None:
+            value = next(rest, None)
+        if value is None or value.startswith("-"):
+            raise Refused(f"the option {name} needs a value")
+        options.append((option, value))
+    return options
+
+
+def overlaps(first, second):
+    return os.path.commonpath([first, second]) in (first, second)
+
+
+def check(args, folders):
+    for option, value in checked_options(args):
+        key = value.partition("=")[0].strip()
+        if option == "--config" and key not in ALLOWED_KEYS:
+            raise Refused(f"the config key {key} is not permitted")
+        if option == "--add-dir" and is_linked_worktree(folders):
+            if overlaps(os.path.realpath(value), os.path.realpath(folders[1])):
+                raise Refused(f"--add-dir {value} gives access to the repository Git folder")
 
 
 def main():
     args = sys.argv[1:]
-    if changes_folder(args):
-        print("rx-codex: do not use -C or --cd. Run rx-codex in the worktree.", file=sys.stderr)
+    folders = git_folders()
+    try:
+        check(args, folders)
+    except Refused as refusal:
+        print(f"rx-codex: {refusal}.", file=sys.stderr)
         return 2
-    os.execvp("codex", ["codex", *APPROVAL_ARGS, *profile_args(), *args])
+    os.execvp("codex", ["codex", *APPROVAL_ARGS, *profile_args(folders), *args])
 
 
 if __name__ == "__main__":
