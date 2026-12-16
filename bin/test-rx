@@ -1119,11 +1119,22 @@ class RestartReviewTests(Base):
 
     def test_n6_cancel_or_failure_never_closes_the_shell(self):
         plan = self.save_plan(mode="shell", shell_pid=7, shell_starting=True)
-        rx.discard_restart_candidate(self.source, plan)
-        self.assertEqual(self.closed, [])
-        rx.cancel_restart(self.source)
+        with patch.object(rx, "pid_alive", return_value=False):
+            rx.discard_restart_candidate(self.source, plan)
+            self.assertEqual(self.closed, [])
+            rx.cancel_restart(self.source)
         self.assertEqual(self.closed, [])
         self.assertNotIn("restart_plan", state.read_record(CHILD))
+
+    def test_pid_alive_treats_permission_denied_as_alive(self):
+        with patch.object(rx.os, "kill", side_effect=PermissionError) as kill:
+            self.assertTrue(rx.pid_alive(42))
+        kill.assert_called_once_with(42, 0)
+
+    def test_pid_alive_treats_missing_process_as_dead(self):
+        with patch.object(rx.os, "kill", side_effect=ProcessLookupError) as kill:
+            self.assertFalse(rx.pid_alive(42))
+        kill.assert_called_once_with(42, 0)
 
     def test_n6_waits_for_the_original_shell_before_typing(self):
         plan = self.save_plan(mode="shell", shell_pid=7)

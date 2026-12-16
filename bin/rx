@@ -612,6 +612,8 @@ def pid_alive(pid):
         return True
     except ProcessLookupError:
         return False
+    except PermissionError:
+        return True
 
 
 def active_restart(record, plan):
