@@ -2003,12 +2003,14 @@ class RxCodexTests(unittest.TestCase):
         protected = [git_dir / "commondir", git_dir / "gitdir", git_dir / "config.worktree"]
         entries = [f'"{path}"="write"' for path in writable] + [f'"{path}"="read"' for path in protected]
         profile = 'permissions.rx-worker={extends=":workspace",filesystem={' + ",".join(entries) + "}}"
-        self.assertEqual(args, ["-c", 'default_permissions="rx-worker"', "-c", profile, "-m", "model", "task"])
+        self.assertEqual(args, ["-c", 'approval_policy="never"', "-c", 'default_permissions="rx-worker"',
+                                "-c", profile, "-m", "model", "task"])
 
     def test_other_folders_add_no_profile(self):
         for cwd in [self.repo, self.root]:
             with self.subTest(cwd=cwd):
-                self.assertEqual(json.loads(self.run_codex(cwd, "-m", "model").stdout), ["-m", "model"])
+                self.assertEqual(json.loads(self.run_codex(cwd, "-m", "model").stdout),
+                                 ["-c", 'approval_policy="never"', "-m", "model"])
 
     def test_folder_change_is_refused(self):
         for args in [["-C", "x"], ["-Cx"], ["--cd", "x"], ["--cd=x"]]:
@@ -2018,7 +2020,7 @@ class RxCodexTests(unittest.TestCase):
 
     def test_prompt_after_separator_is_not_an_option(self):
         args = json.loads(self.run_codex(self.repo, "--", "-C").stdout)
-        self.assertEqual(args, ["--", "-C"])
+        self.assertEqual(args, ["-c", 'approval_policy="never"', "--", "-C"])
 
 
 if __name__ == "__main__":

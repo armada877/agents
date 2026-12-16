@@ -12,8 +12,10 @@ rx-codex -m <model> --add-dir <report folder> "<first prompt>"
 - Run it in the worktree. It reads the Git folders of the current folder.
 - It refuses `-C` and `--cd`, with exit code 2.
 - It passes each other argument to `codex` unchanged.
+- It always sets `approval_policy="never"`. The worker cannot ask to run a
+  command outside the sandbox.
 - In a linked worktree, it adds the permission profile `rx-worker`.
-- In other folders, it adds no profile. The Codex settings of the user apply.
+- In other folders, it adds no profile. The sandbox settings of the user apply.
 - Do not add `-s` or `--sandbox` in a linked worktree. Codex refuses both a
   sandbox mode and a permission profile.
 
@@ -29,6 +31,9 @@ The profile extends the built-in `:workspace` profile.
 
 The repository `config`, `hooks`, `info`, and `packed-refs` stay read-only.
 The network stays closed. Do not open it to reach the Rex socket.
+
+An `allow` rule in `~/.codex/rules` can still run a matching command outside
+the sandbox. `[code: Codex 0.177.4, core/src/tools/sandboxing.rs]`
 
 ## Accepted risks
 

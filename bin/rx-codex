@@ -7,6 +7,7 @@ import sys
 
 
 PROFILE = "rx-worker"
+APPROVAL_ARGS = ["-c", 'approval_policy="never"']
 
 
 def git_folders():
@@ -41,7 +42,7 @@ def main():
     if changes_folder(args):
         print("rx-codex: do not use -C or --cd. Run rx-codex in the worktree.", file=sys.stderr)
         return 2
-    os.execvp("codex", ["codex", *profile_args(), *args])
+    os.execvp("codex", ["codex", *APPROVAL_ARGS, *profile_args(), *args])
 
 
 if __name__ == "__main__":
