@@ -143,28 +143,38 @@ A timeout returns exit 124. `[test: bin/test-rx]`
 It checks each target again before restart. Other agents remain outside this run.
 It prints a result for each target and exits 1 if any target fails.
 `--force` permits `role=hypervisor`. It does not bypass the safe checks.
-`--dry-run` waits for readiness and prints the plan without sending input. `[test: bin/test-rx]`
+`--dry-run` prints the plan without sending input. `[test: bin/test-rx]`
 
-New `rx run -- claude ...` panes use a shell with job control.
-The shell exits with Claude during a normal exit.
-During restart, a temporary marker makes the shell stay in the same pane.
-The helper waits for the old PID to exit and the shell to reach the foreground.
-It then runs `claude --continue` through a new wrapper in the previous foreground directory.
-The login shell refreshes PATH before it starts Claude.
-The helper keeps the name, labels, parent, and block ID. `[code: bin/rx:448]`
+The helper reads the exact Claude session ID before exit.
+It waits for the old PID to exit, then starts a new pane with `claude --resume ID`.
+It uses the old foreground directory and a plain `claude` command through the Rex login environment.
+This lets PATH select the current mise version.
+It keeps the name, labels, parent, notification setting, and session ownership.
+It changes each child record to use the new block as its parent.
+The output lists both block IDs and both PIDs. `[test: bin/test-rx]`
 
-Old direct program panes cannot start another command after exit with the current Rex API.
-The helper skips them with a message. Start new Claude panes with `rx run` to enable restart.
-One string with spaces still runs as a shell command and does not get the wrapper.
-Give `claude` and each argument separately. `[help: rex run]` `[test: bin/test-rx]`
+On Linux, the helper reads the original command and keeps selected flags.
+These flags are `--model`, `--effort`, `--permission-mode`, `--agent`, `--brief`,
+`--disable-slash-commands`, and `--dangerously-skip-permissions`.
+It does not copy the original prompt or settings text into the restart plan.
+If the command is unreadable, it resumes without those flags. `[test: bin/test-rx]`
+
+Restart needs a watcher from this version, or no watcher.
+It refuses an older or unknown watcher before it sends input, including with `--force`.
+Stop the older watcher process, then start `rx watch` from this version before you restart agents.
+The helper checks the watcher protocol and its lock ownership through Linux `/proc` files.
+If it cannot check an active watcher, it refuses the restart.
+Without a watcher, the helper holds its lock during restart. `[test: bin/test-rx]`
+
+The watcher keeps children alive during pane replacement.
+A saved restart plan also protects children after an exit or launch failure.
+Read the pane and retry `rx restart NAME` to use that saved plan.
+The retry uses the saved session ID and does not send another `/exit`.
+The helper sends no replacement command before it confirms the old process has exited. `[test: bin/test-rx]`
 
 The helper skips Codex and other apps.
 `codex resume --last` selects the newest session for the directory, which can belong to another pane.
 It does not bind the resume command to the target pane's session. `[help: codex resume]`
-
-After an exit or startup timeout, read the pane before you retry.
-The old process can finish its exit after the timeout.
-The helper sends no replacement command before it confirms the old process has exited. `[test: bin/test-rx]`
 
 ## Wait
 
