@@ -1098,6 +1098,8 @@ class RestartReviewTests(Base):
         argv = b"claude\0--model\0haiku\0original prompt\0--add-dir\0/tmp\0"
         with patch.object(Path, "read_bytes", return_value=argv), patch.object(rx, "observe", side_effect=observe), \
                 patch.object(rx, "interactive_shell", return_value=True), \
+                patch.object(rx, "process_parent", return_value=7), \
+                patch.object(rx, "shell_prompt_ready", return_value=True), \
                 patch.object(rx, "deliver", side_effect=deliver), \
                 patch.object(rx, "pid_alive", side_effect=lambda pid: progress["old_alive"] if pid == 42 else True):
             result = rx.restart_one(self.source, self.args())
@@ -1163,6 +1165,203 @@ class RestartReviewTests(Base):
         self.save(self.source)
         with patch.object(rx, "observe", return_value=seen()):
             self.assertTrue(rx.ready(self.source)[0])
+
+
+    def test_s1_failed_shell_resume_can_retry_with_the_saved_session(self):
+        self.source.update(program="bash", window_id="window:old")
+        self.save(self.source)
+        progress = {"old_alive": True, "attempts": 0}
+        typed = []
+
+        def observe(item):
+            pid = 42 if progress["old_alive"] else 43 if progress["attempts"] > 1 else 7
+            value = self.observation(pid=pid) if pid != 7 else seen(pid=7)
+            value["foreground"]["name"] = "claude" if pid != 7 else "bash"
+            value["child"] = {"pid": 7, "name": "bash"}
+            value["ancestors"] = [{"pid": 7, "name": "bash"}]
+            return value
+
+        def deliver(item, text, **kwargs):
+            typed.append(text)
+            if text == "/exit":
+                progress["old_alive"] = False
+            else:
+                progress["attempts"] += 1
+                current = state.read_record(CHILD)
+                current["restart_plan"]["shell_started_at"] = 0
+                self.save(current)
+            return True
+
+        with patch.object(rx, "observe", side_effect=observe), patch.object(rx, "deliver", side_effect=deliver), \
+                patch.object(rx, "interactive_shell", return_value=True), patch.object(rx, "process_parent", return_value=7), \
+                patch.object(rx, "shell_prompt_ready", side_effect=lambda *args: not progress["old_alive"] and progress["attempts"] < 2), \
+                patch.object(rx, "pid_alive", side_effect=lambda pid: progress["old_alive"] if pid == 42 else True):
+            with self.assertRaises(rx.RxError) as caught:
+                rx.restart_one(self.source, self.args())
+            self.assertIn("--resume exact-session", caught.exception.details["resume_command"])
+            failed = state.read_record(CHILD)
+            self.assertFalse(failed["restart_plan"].get("shell_starting"))
+            self.assertTrue(failed.get("expected_app"))
+            self.assertEqual(state.read_record(OTHER)["parent"], CHILD)
+            result = rx.restart_one(failed, self.args())
+        self.assertTrue(result["restarted"])
+        self.assertEqual((result["old_block_id"], result["new_block_id"]), (CHILD, CHILD))
+        self.assertEqual(progress["attempts"], 2)
+        self.assertEqual(typed.count("/exit"), 1)
+        self.assertEqual(state.read_record(OTHER)["parent"], CHILD)
+
+    def test_s1_cancel_prints_recovery_and_blocks_bare_shell_messages(self):
+        self.save_plan(mode="shell", shell_pid=7, shell_starting=True)
+        with patch.object(sys, "stdout", StringIO()) as output:
+            rx.command_restart(self.args("--cancel"))
+        result = json.loads(output.getvalue())
+        self.assertIn("--resume exact-session", result["resume_command"])
+        bare = seen(pid=7)
+        bare["child"] = {"pid": 7, "name": "bash"}
+        bare["foreground"]["name"] = "bash"
+        with patch.object(rx, "observe", return_value=bare), patch.object(rx, "api") as api:
+            self.assertFalse(rx.ready(self.source)[0])
+            self.assertFalse(rx.deliver(state.read_record(CHILD), "REPORT"))
+            with patch.object(rx.time, "monotonic", side_effect=[0, 2]):
+                with self.assertRaises(rx.RxError):
+                    rx.send_when_ready(self.source, "REPORT", True, 1, 1)
+        api.assert_not_called()
+        with patch.object(rx, "observe", return_value=self.observation(pid=43)), patch.object(rx, "pid_alive", return_value=True):
+            self.assertTrue(rx.ready(self.source)[0])
+
+    def test_s1_stale_status_for_a_dead_claude_cannot_accept_input(self):
+        self.source["expected_app"] = "claude-code"
+        self.save(self.source)
+        with patch.object(rx, "observe", return_value=self.observation(pid=43)), \
+                patch.object(rx, "pid_alive", return_value=False), patch.object(rx, "api") as api:
+            self.assertFalse(rx.ready(self.source)[0])
+            self.assertFalse(rx.deliver(self.source, "REPORT"))
+        api.assert_not_called()
+
+    def test_s1_error_json_includes_the_resume_command(self):
+        error = rx.RxError("blocked", "failed shell resume", resume_command="claude --resume exact-session")
+        with patch.object(rx, "command_restart", side_effect=error), patch.object(sys, "stderr", StringIO()) as output:
+            code = rx.main(["restart", "owner"])
+        self.assertEqual(code, 9)
+        self.assertEqual(json.loads(output.getvalue())["error"]["resume_command"], "claude --resume exact-session")
+
+    def test_s2_nested_shell_is_refused_before_exit(self):
+        value = self.observation()
+        value["child"] = {"pid": 7, "name": "bash"}
+        value["ancestors"] = [{"pid": 8, "name": "bash"}, {"pid": 7, "name": "bash"}]
+        with patch.object(rx, "observe", return_value=value), patch.object(rx, "interactive_shell", return_value=True), \
+                patch.object(rx, "process_parent", return_value=8), patch.object(rx, "deliver") as deliver:
+            with self.assertRaises(rx.RxError) as caught:
+                rx.restart_one(self.source, self.args())
+        self.assertIn("direct child", str(caught.exception))
+        deliver.assert_not_called()
+        self.assertNotIn("restart_plan", state.read_record(CHILD))
+        self.assertEqual(self.closed, [])
+
+    def test_s2_parent_stat_parser_handles_parentheses_in_the_name(self):
+        with patch.object(Path, "read_text", return_value="42 (claude (worker)) S 7 0 0"):
+            self.assertEqual(rx.process_parent(42), 7)
+        with patch.object(Path, "read_text", side_effect=OSError()):
+            self.assertIsNone(rx.process_parent(42))
+
+    def test_s3_ctrl_u_precedes_the_resume_paste(self):
+        plan = self.save_plan(mode="shell", shell_pid=7)
+        bare = seen(pid=7)
+        bare["child"] = {"pid": 7, "name": "bash"}
+        bare["foreground"]["name"] = "bash"
+        events = []
+
+        def rex(*args, **kwargs):
+            events.append(args[-1])
+            return SimpleNamespace(returncode=0, stdout="{}")
+
+        def api(session, method, payload):
+            events.append("paste")
+            self.assertIn("--resume exact-session", payload["event"]["payload"]["text"])
+
+        with patch.object(rx, "observe", return_value=bare), patch.object(rx, "pid_alive", return_value=False), \
+                patch.object(rx, "shell_prompt_ready", return_value=True), patch.object(rx, "rex", side_effect=rex), \
+                patch.object(rx, "api", side_effect=api):
+            rx.resume_restart_shell(self.source, plan)
+        self.assertEqual(events, ["ctrl+u", "paste", "enter"])
+
+    def test_s6_read_builtin_is_not_a_shell_prompt(self):
+        plan = self.save_plan(mode="shell", shell_pid=7)
+        bare = seen(pid=7)
+        bare["child"] = {"pid": 7, "name": "bash"}
+        bare["foreground"]["name"] = "bash"
+
+        def metadata(*args):
+            if args[-1] == "input_mode":
+                return {"canonical": True, "echo": True, "signals": True}
+            return {"screen": "primary", "modes": [{"name": "bracketed_paste", "set": True}]}
+
+        with patch.object(rx, "observe", return_value=bare), patch.object(rx, "pid_alive", return_value=False), \
+                patch.object(rx, "interactive_shell", return_value=True), patch.object(rx, "capture", return_value="proof$ "), \
+                patch.object(rx, "rex_json", side_effect=metadata), patch.object(rx, "rex") as keys, \
+                patch.object(rx, "deliver") as deliver:
+            with self.assertRaises(rx.RxError) as caught:
+                rx.resume_restart_shell(self.source, plan)
+        self.assertIn("verified prompt", str(caught.exception))
+        keys.assert_not_called()
+        deliver.assert_not_called()
+
+    def test_s6_readline_input_without_a_visible_prompt_is_refused(self):
+        plan = self.save_plan(mode="shell", shell_pid=7)
+        bare = seen(pid=7)
+        bare["child"] = {"pid": 7, "name": "bash"}
+        bare["foreground"]["name"] = "bash"
+
+        def metadata(*args):
+            if args[-1] == "input_mode":
+                return {"canonical": False, "echo": False, "signals": True}
+            return {"screen": "primary", "modes": [{"name": "bracketed_paste", "set": True}]}
+
+        with patch.object(rx, "interactive_shell", return_value=True), patch.object(rx, "rex_json", side_effect=metadata):
+            with patch.object(rx, "capture", return_value="value: "):
+                self.assertFalse(rx.shell_prompt_ready(self.source, plan, bare))
+            with patch.object(rx, "capture", return_value="proof$ # unfinished draft"):
+                self.assertTrue(rx.shell_prompt_ready(self.source, plan, bare))
+
+    def test_s8_wrapped_draft_uses_the_logical_prompt_line(self):
+        plan = self.save_plan(mode="shell", shell_pid=7)
+        bare = seen(pid=7)
+        bare["child"] = {"pid": 7, "name": "bash"}
+        bare["foreground"]["name"] = "bash"
+
+        def metadata(*args):
+            if args[-1] == "input_mode":
+                return {"canonical": False, "echo": False, "signals": True}
+            return {"screen": "primary", "modes": [{"name": "bracketed_paste", "set": True}]}
+
+        def capture(item, unwrap=False):
+            return "proof$ # a long draft" if unwrap else "proof$ # a long\ndraft"
+
+        with patch.object(rx, "interactive_shell", return_value=True), patch.object(rx, "rex_json", side_effect=metadata), \
+                patch.object(rx, "capture", side_effect=capture) as captured:
+            self.assertTrue(rx.shell_prompt_ready(self.source, plan, bare))
+        self.assertTrue(captured.call_args.kwargs["unwrap"])
+
+    def test_s8_retry_does_not_retype_when_new_claude_already_runs(self):
+        plan = self.save_plan(mode="shell", shell_pid=7, shell_starting=True, shell_started_at=0)
+        value = self.observation(pid=43)
+        value["child"] = {"pid": 7, "name": "bash"}
+        with patch.object(rx, "observe", return_value=value), patch.object(rx, "pid_alive", return_value=False), \
+                patch.object(rx, "shell_prompt_ready", return_value=False), patch.object(rx, "deliver") as deliver:
+            rx.resume_restart_shell(self.source, plan)
+        deliver.assert_not_called()
+        self.assertTrue(state.read_record(CHILD)["restart_plan"]["shell_starting"])
+
+    def test_s1_older_watcher_protocol_cannot_ignore_the_bare_shell_guard(self):
+        folder = state.state_home() / "rx"
+        folder.mkdir(parents=True, exist_ok=True)
+        with (folder / "watch.lock").open("a") as stream:
+            rx.fcntl.flock(stream, rx.fcntl.LOCK_EX | rx.fcntl.LOCK_NB)
+            (folder / "watch-version.json").write_text(json.dumps({"pid": os.getpid(), "restart_protocol": 2}))
+            with patch.object(rx, "watcher_lock_pid", return_value=os.getpid()):
+                with self.assertRaises(rx.RxError):
+                    with rx.restart_watcher_guard():
+                        self.fail("older watcher accepted")
 
 
 

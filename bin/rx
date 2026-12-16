@@ -38,15 +38,16 @@ DETACH_SEND_TIMEOUT = 3600
 SEND_FAILURE_LOG = "send-failures.log"
 HOST = None
 REGISTRY_DEPTH = ContextVar("rx_registry_depth", default=0)
-RESTART_PROTOCOL = 2
+RESTART_PROTOCOL = 3
 SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash"}
 IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 
 
 class RxError(Exception):
-    def __init__(self, kind, message):
+    def __init__(self, kind, message, **details):
         super().__init__(message)
         self.kind = kind
+        self.details = details
 
 
 def now():
@@ -341,8 +342,9 @@ def input_is_empty(screen):
     return False
 
 
-def capture(record):
-    result = rex("block", "capture", "-s", record["session_id"], "-b", record["block_id"], "--trim", check=False)
+def capture(record, unwrap=False):
+    options = ["--trim", "--unwrap"] if unwrap else ["--trim"]
+    result = rex("block", "capture", "-s", record["session_id"], "-b", record["block_id"], *options, check=False)
     if result.returncode:
         raise RxError("not_found", f"{label(record)} is gone")
     return result.stdout
@@ -352,6 +354,17 @@ def label(record):
     return record.get("name") or record["block_id"]
 
 
+def accepts_agent_input(record, observation=None):
+    expected = record.get("expected_app")
+    if not expected:
+        return True
+    observation = observe(record) if observation is None else observation
+    status = observation.get("status") or {}
+    pid = (status.get("owner") or {}).get("pid")
+    return (status.get("app") == expected and isinstance(pid, int) and pid > 0
+            and (observation.get("foreground") or {}).get("pid") == pid and pid_alive(pid))
+
+
 def ready(record):
     record = follow_record(record)
     if restart_pending(record):
@@ -359,6 +372,8 @@ def ready(record):
     observation = observe(record)
     if not observation["exists"]:
         raise RxError("finished", f"{label(record)} is gone")
+    if not accepts_agent_input(record, observation):
+        return False, observation
     state = state_of(observation)
     if state is None and not first_turn_pending(record, observation):
         return True, observation
@@ -404,6 +419,8 @@ def deliver(record, text, restart_id=None):
         record = follow_record(record)
         plan = record.get("restart_plan")
         if plan and (not restart_id or plan.get("id") != restart_id):
+            return False
+        if not restart_id and not accepts_agent_input(record):
             return False
         if restart_id:
             allowed = plan and plan.get("id") == restart_id and (text == "/exit" or (
@@ -631,6 +648,14 @@ def interactive_shell(pid):
     return True
 
 
+def process_parent(pid):
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return int(fields[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def restart_mode(observation, pid):
     child = observation.get("child") or {}
     if child.get("pid") == pid:
@@ -638,6 +663,8 @@ def restart_mode(observation, pid):
     if child.get("name") in SHELL_PROGRAMS and child.get("pid"):
         if (any(item.get("pid") == child["pid"] for item in observation.get("ancestors") or [])
                 and interactive_shell(child["pid"])):
+            if process_parent(pid) != child["pid"]:
+                raise RxError("blocked", "Claude must be a direct child of the pane shell; nested shells cannot restart")
             return "shell", child["pid"]
     raise RxError("blocked", "pane must run Claude or a supported shell with Claude in the foreground")
 
@@ -692,6 +719,8 @@ def arm_restart(record, plan, deadline=None):
     with registry_guard():
         current = rx_state.read_record(record["block_id"]) or record
         current["restart_plan"] = plan
+        if plan.get("mode") == "shell":
+            current["expected_app"] = "claude-code"
         rx_state.write_record(current)
     time.sleep(1)
     with registry_guard():
@@ -726,6 +755,42 @@ def shell_returned(observation, plan):
             and (observation.get("child") or {}).get("pid") == plan.get("shell_pid"))
 
 
+def shell_resume_command(record, plan):
+    return "hash -r; cd -- " + shlex.quote(plan["cwd"]) + " && " + shlex.join([
+        *restart_environment(record), *plan["command"]])
+
+
+def shell_prompt_ready(record, plan, observation=None):
+    observation = observe(record) if observation is None else observation
+    if not shell_returned(observation, plan) or not interactive_shell(plan["shell_pid"]):
+        return False
+    prefix = ("block", "call", "-s", record["session_id"], "-b", record["block_id"])
+    try:
+        mode = rex_json(*prefix, "input_mode")
+        if mode.get("canonical") is not False or mode.get("echo") is not False or mode.get("signals") is not True:
+            return False
+        modes = rex_json(*prefix, "modes")
+        if modes.get("screen") != "primary" or not any(
+                item.get("name") == "bracketed_paste" and item.get("set") for item in modes.get("modes") or []):
+            return False
+        line = next((item for item in reversed(capture(record, unwrap=True).splitlines()) if item.strip()), "")
+        return bool(re.search(r"[$#%❯›>](?:\s|$)", line))
+    except RxError:
+        return False
+
+
+@registry_guard()
+def reset_shell_attempt(record, plan, observation=None):
+    current = active_restart(record, plan)
+    if not pid_alive(plan["old_pid"]) and shell_prompt_ready(current, plan, observation):
+        current["restart_plan"].pop("shell_starting", None)
+        current["restart_plan"].pop("shell_started_at", None)
+        current["expected_app"] = "claude-code"
+        rx_state.write_record(current)
+        return True
+    return False
+
+
 def wait_restart_exit(record, plan, deadline):
     while True:
         current = active_restart(record, plan)
@@ -748,6 +813,7 @@ def discard_restart_candidate(record, plan):
     current = active_restart(record, plan)
     saved = current["restart_plan"]
     if saved.get("mode") == "shell":
+        reset_shell_attempt(current, plan)
         return
     candidate_id = saved.get("candidate_block_id")
     candidate = rx_state.read_record(candidate_id) if candidate_id else None
@@ -765,16 +831,19 @@ def discard_restart_candidate(record, plan):
 def resume_restart_shell(record, plan):
     current = active_restart(record, plan)
     saved = current["restart_plan"]
-    if saved.get("shell_starting"):
-        return current
     observation = observe(current)
-    if (not shell_returned(observation, plan) or not interactive_shell(plan["shell_pid"])
-            or pid_alive(plan["old_pid"])):
-        raise RxError("blocked", "the original shell is not ready for resume")
-    command = "hash -r; cd -- " + shlex.quote(plan["cwd"]) + " && " + shlex.join([
-        *restart_environment(current), *plan["command"]])
-    saved.update(shell_starting=True, shell_command=command)
+    if saved.get("shell_starting"):
+        if not reset_shell_attempt(current, plan, observation):
+            return current
+        current = active_restart(record, plan)
+        saved = current["restart_plan"]
+    if pid_alive(plan["old_pid"]) or not shell_prompt_ready(current, plan, observation):
+        raise RxError("blocked", "the original shell is not at a verified prompt; no resume command was sent")
+    command = shell_resume_command(current, plan)
+    saved.update(shell_starting=True, shell_started_at=time.time(), shell_command=command)
+    current["expected_app"] = "claude-code"
     rx_state.write_record(current)
+    rex("block", "send-key", "-s", current["session_id"], "-b", current["block_id"], "ctrl+u")
     deliver(current, command, restart_id=plan["id"])
     return current
 
@@ -855,6 +924,11 @@ def verify_restart(record, plan, candidate, deadline):
                 return {**plan, "restarted": True, "in_place": plan.get("mode") == "shell",
                         "new_block_id": candidate["block_id"], "new_pid": pid,
                         "children": children, "foreground": observation.get("foreground")}
+        if plan.get("mode") == "shell":
+            current = active_restart(record, plan)
+            started_at = current["restart_plan"].get("shell_started_at", time.time())
+            if time.time() - started_at >= 1 and reset_shell_attempt(current, plan, observation):
+                raise RxError("blocked", "Claude did not start; retry the saved shell resume")
         if not observation["exists"] or observation.get("last_exit"):
             raise RxError("finished", "replacement failed to start; retry or cancel the saved plan")
         if time.monotonic() >= deadline:
@@ -881,7 +955,7 @@ def restart_locked(record, args):
         wait_restart_exit(record, plan, deadline)
         candidate = replace_restart_pane(record, plan)
         return verify_restart(record, plan, candidate, deadline)
-    except BaseException:
+    except BaseException as error:
         if plan and "id" in plan:
             with registry_guard():
                 current = rx_state.read_record(record["block_id"])
@@ -891,6 +965,9 @@ def restart_locked(record, args):
                     if pid_alive(plan["old_pid"]):
                         current.pop("restart_plan", None)
                         rx_state.write_record(current)
+        if isinstance(error, RxError) and plan and plan.get("mode") == "shell":
+            current = rx_state.read_record(record["block_id"]) or record
+            error.details["resume_command"] = shell_resume_command(current, plan)
         raise
 
 
@@ -900,6 +977,8 @@ def cancel_restart(record):
     plan = record.pop("restart_plan", None)
     if not plan:
         return record
+    if plan.get("mode") == "shell":
+        record["expected_app"] = "claude-code"
     rx_state.write_record(record)
     candidate_id = plan.get("candidate_block_id")
     candidate = rx_state.read_record(candidate_id) if candidate_id else None
@@ -972,9 +1051,15 @@ def command_restart(args):
     if args.cancel:
         if args.idle or args.dry_run:
             raise RxError("usage", "--cancel needs NAME and cannot use --idle or --dry-run")
-        record = cancel_restart(resolve(args.target))
+        current = resolve(args.target)
+        plan = current.get("restart_plan") or {}
+        recovery = shell_resume_command(current, plan) if plan.get("mode") == "shell" else None
+        record = cancel_restart(current)
         ensure_watcher()
-        print_json({"name": label(record), "cancelled": True})
+        result = {"name": label(record), "cancelled": True}
+        if recovery:
+            result["resume_command"] = recovery
+        print_json(result)
         return 0
     if args.idle:
         results = []
@@ -987,7 +1072,7 @@ def command_restart(args):
                     continue
                 results.append(restart_one(record, args))
             except RxError as error:
-                results.append({"name": label(record), "error": {"kind": error.kind, "message": str(error)}})
+                results.append({"name": label(record), "error": {"kind": error.kind, "message": str(error), **error.details}})
         print_json({"targets": results})
         return 1 if any("error" in item for item in results) else 0
     print_json(restart_one(resolve(args.target), args))
@@ -1524,7 +1609,7 @@ def main(argv=None):
             check_host_send(args)
         return args.func(args)
     except RxError as error:
-        print(json.dumps({"error": {"kind": error.kind, "message": str(error)}}), file=sys.stderr)
+        print(json.dumps({"error": {"kind": error.kind, "message": str(error), **error.details}}), file=sys.stderr)
         return EXIT_CODES.get(error.kind, 1)
 
 
