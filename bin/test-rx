@@ -1942,5 +1942,55 @@ class PeerTests(Base):
         self.assertEqual(state.read_record(CHILD)["state"], "live")
 
 
+class RxCodexTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.repo = self.root / "repo"
+        self.tree = self.root / "tree"
+        self.env = {"PATH": f"{self.root}:{os.environ['PATH']}", "HOME": str(self.root),
+                    "GIT_CONFIG_NOSYSTEM": "1"}
+        fake = self.root / "codex"
+        fake.write_text("#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+        fake.chmod(0o755)
+        self.git("init", "-q", "-b", "main", str(self.repo))
+        self.git("-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                 "commit", "-q", "--allow-empty", "-m", "init")
+        self.git("-C", str(self.repo), "worktree", "add", "-q", str(self.tree), "-b", "topic")
+
+    def git(self, *args):
+        subprocess.run(["git", *args], env=self.env, check=True, capture_output=True)
+
+    def run_codex(self, cwd, *args):
+        return subprocess.run([str(Path(__file__).resolve().with_name("rx-codex")), *args],
+                              cwd=cwd, env=self.env, capture_output=True, text=True, timeout=20)
+
+    def test_linked_worktree_adds_profile(self):
+        args = json.loads(self.run_codex(self.tree, "-m", "model", "task").stdout)
+        common = self.repo / ".git"
+        git_dir = common / "worktrees/tree"
+        writable = [git_dir, common / "objects", common / "refs/heads", common / "logs/refs/heads"]
+        protected = [git_dir / "commondir", git_dir / "gitdir", git_dir / "config.worktree"]
+        entries = [f'"{path}"="write"' for path in writable] + [f'"{path}"="read"' for path in protected]
+        profile = 'permissions.rx-worker={extends=":workspace",filesystem={' + ",".join(entries) + "}}"
+        self.assertEqual(args, ["-c", 'default_permissions="rx-worker"', "-c", profile, "-m", "model", "task"])
+
+    def test_other_folders_add_no_profile(self):
+        for cwd in [self.repo, self.root]:
+            with self.subTest(cwd=cwd):
+                self.assertEqual(json.loads(self.run_codex(cwd, "-m", "model").stdout), ["-m", "model"])
+
+    def test_folder_change_is_refused(self):
+        for args in [["-C", "x"], ["-Cx"], ["--cd", "x"], ["--cd=x"]]:
+            with self.subTest(args=args):
+                result = self.run_codex(self.tree, *args)
+                self.assertEqual((result.returncode, result.stdout), (2, ""))
+
+    def test_prompt_after_separator_is_not_an_option(self):
+        args = json.loads(self.run_codex(self.repo, "--", "-C").stdout)
+        self.assertEqual(args, ["--", "-C"])
+
+
 if __name__ == "__main__":
     unittest.main()

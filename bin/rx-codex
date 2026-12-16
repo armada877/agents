@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+
+import json
+import os
+import subprocess
+import sys
+
+
+PROFILE = "rx-worker"
+
+
+def git_folders():
+    result = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
+                            capture_output=True, text=True)
+    lines = result.stdout.splitlines()
+    return lines if result.returncode == 0 and len(lines) == 2 else None
+
+
+def permissions(git_dir, common_dir):
+    writable = [git_dir] + [os.path.join(common_dir, name) for name in ("objects", "refs/heads", "logs/refs/heads")]
+    protected = [os.path.join(git_dir, name) for name in ("commondir", "gitdir", "config.worktree")]
+    grants = [(path, "write") for path in writable] + [(path, "read") for path in protected]
+    entries = ",".join(f"{json.dumps(path, ensure_ascii=False)}={json.dumps(access)}" for path, access in grants)
+    return f'permissions.{PROFILE}={{extends=":workspace",filesystem={{{entries}}}}}'
+
+
+def profile_args():
+    folders = git_folders()
+    if folders is None or os.path.realpath(folders[0]) == os.path.realpath(folders[1]):
+        return []
+    return ["-c", f"default_permissions={json.dumps(PROFILE)}", "-c", permissions(*folders)]
+
+
+def changes_folder(args):
+    options = args[:args.index("--")] if "--" in args else args
+    return any(arg == "--cd" or arg.startswith(("--cd=", "-C")) for arg in options)
+
+
+def main():
+    args = sys.argv[1:]
+    if changes_folder(args):
+        print("rx-codex: do not use -C or --cd. Run rx-codex in the worktree.", file=sys.stderr)
+        return 2
+    os.execvp("codex", ["codex", *profile_args(), *args])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
