@@ -55,7 +55,7 @@ with `cat "$(realpath <this skill's base directory>)/../system-store.md"`.
 7. After approval, write the service entry and port in the store inventory.
    Commit under the store lock. Every deploy needs this entry first.
    Run `bin/deploy <service> <commit>` in the services repo.
-   `bin/deploy` refuses Postbox. For Postbox, run
+   It refuses Postbox. For Postbox, run
    `postbox-v3/deploy-app <commit>` in the services repo. Its rollback is
    `postbox-v3/rollback-app <commit>`. Then write the inventory entry and
    the `deploys.log` line yourself, under the store lock.
@@ -68,7 +68,6 @@ with `cat "$(realpath <this skill's base directory>)/../system-store.md"`.
    `<date> <service> <digest or SHA> <result>`.
    The command commits under `flock -w 60 "$store/.lock"`.
    Check the result. Use no separate store owner.
-9. Report to your owner.
 
 ## Report
 

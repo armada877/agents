@@ -7,7 +7,7 @@ description: >-
 
 # rx owner
 
-Own one repo goal. Talk directly to the user. Get their name with `git config user.name`.
+Talk directly to the user. Get their name with `git config user.name`.
 
 ## Hard rules
 
@@ -120,7 +120,7 @@ rx run --name w-<slug> --cwd <worktree> --label role=worker --label rank=4 \
 - Run `rx wait w-<slug> --timeout 30`. If it reports `blocked`, run
   `rx read w-<slug> --lines 40`. A trust prompt goes to the user.
 
-Then do not wait on a worker. End your turn. The worker's `REPORT:` message
+Then end your turn without waiting. The worker's `REPORT:` message
 is the done signal. The rx watcher notes a blocked or exited worker. On
 `blocked`, run `rx read <worker> --lines 200` and ask the user.
 
@@ -143,8 +143,7 @@ Else, or on failure, use `rx send <name> "<text>"`. See `bin/rx.md`.
 5. After the pass, merge with `gh pr merge`. A finding stays open only if the
    user accepts it in their own words.
 6. For live services, start a `service-deploy` worker. Get user approval
-   one time per deploy. Then the worker runs the services repo deploy
-   command and updates the inventory and deploy log.
+   one time per deploy. The worker deploys and updates the store.
    Use no separate store owner.
 
 Before planning host changes, read the system store named in
