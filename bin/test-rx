@@ -508,14 +508,18 @@ class RestartTests(Base):
         with patch.object(rx, "observe", side_effect=[old, old, old, exited, new]), \
                 patch.object(rx, "capture", return_value="❯ "), patch.object(rx, "deliver") as deliver, \
                 patch.object(rx.os, "kill", side_effect=ProcessLookupError()), \
-                patch.object(rx, "rex_json", return_value={"block_ids": [REPLACEMENT], "window_id": "window:new"}) as create, \
-                patch.object(rx, "api"):
+                patch.object(rx, "rex_json", side_effect=fake_layout) as create, \
+                patch.object(rx, "api") as api, patch.object(rx, "rex") as rex:
             result = rx.restart_one(self.child, self.args())
         self.assertEqual((result["old_pid"], result["new_pid"]), (42, 43))
         self.assertEqual((result["old_block_id"], result["new_block_id"]), (CHILD, REPLACEMENT))
         self.assertEqual(deliver.call_count, 1)
         self.assertEqual(deliver.call_args.args[1], "/exit")
-        command = create.call_args.args
+        holder, command = (call.args for call in create.call_args_list)
+        self.assertEqual(holder[:5], ("split", "-s", CHILD, "-b", CHILD))
+        self.assertEqual(command[:5], ("split", "-s", HOLDER, "-b", HOLDER))
+        api.assert_not_called()
+        rex.assert_called_once_with("block", "close", "-s", HOLDER, HOLDER, check=False)
         self.assertEqual(command[-3:], ("claude", "--resume", "session-keep"))
         self.assertIn(f"RX_PARENT={PARENT}", command)
         self.assertIn("RX_NAME=w-a", command)
@@ -532,13 +536,15 @@ class RestartTests(Base):
         old = self.observation()
         with patch.object(rx, "observe", return_value=old), patch.object(rx, "capture", return_value="❯ "), \
                 patch.object(rx, "deliver") as deliver, patch.object(rx.os, "kill"), \
-                patch.object(rx.time, "monotonic", side_effect=[0, 0, 0, 0, 2]), patch.object(rx, "rex_json") as create:
+                patch.object(rx.time, "monotonic", side_effect=[0, 0, 0, 0, 2]), \
+                patch.object(rx, "rex_json", side_effect=fake_layout) as create, patch.object(rx, "rex") as rex:
             with self.assertRaises(rx.RxError) as caught:
                 rx.restart_one(self.child, self.args("--timeout", "1"))
         self.assertEqual(caught.exception.kind, "timeout")
         self.assertEqual(deliver.call_count, 1)
         self.assertEqual(deliver.call_args.args[1], "/exit")
-        create.assert_not_called()
+        self.assertEqual(create.call_count, 1)
+        rex.assert_called_once_with("block", "close", "-s", HOLDER, HOLDER, check=False)
         self.assertNotIn("restart_plan", state.read_record(CHILD))
         self.assertFalse(rx.orphaned(state.read_record(OTHER)))
 
@@ -650,6 +656,17 @@ class RestartTests(Base):
                 rx.command_restart(rx.parser().parse_args(["restart", *options]))
 
 
+HOLDER = "block:holder"
+
+
+def fake_layout(*args):
+    if args[-1] == "modes":
+        return {"modes": [{"name": "bracketed_paste", "set": True}]}
+    if "restarting" in args:
+        return {"block_ids": [HOLDER]}
+    return {"block_ids": [REPLACEMENT], "window_id": "window:new"}
+
+
 class RestartReviewTests(Base):
     def setUp(self):
         super().setUp()
@@ -679,9 +696,7 @@ class RestartReviewTests(Base):
         api = patch.object(rx, "api", return_value={})
         self.api = api.start()
         self.addCleanup(api.stop)
-        create = patch.object(rx, "rex_json", side_effect=lambda *args: (
-            {"modes": [{"name": "bracketed_paste", "set": True}]} if args[-1] == "modes"
-            else {"block_ids": [REPLACEMENT], "window_id": "window:new"}))
+        create = patch.object(rx, "rex_json", side_effect=fake_layout)
         self.create = create.start()
         self.addCleanup(create.stop)
         watcher = patch.object(rx, "ensure_watcher")
@@ -933,8 +948,40 @@ class RestartReviewTests(Base):
         self.run_restart()
         self.assertEqual(state.read_record(REPLACEMENT)["session_id"], "session:lone")
         self.assertTrue(state.read_record(REPLACEMENT)["own_session"])
-        labels = [call.args[2] for call in self.api.call_args_list if call.args[1] == "session.set_window_label"]
-        self.assertEqual(labels, [{"session_id": "session:lone", "window_id": "window:new", "label": "owner"}])
+        self.api.assert_not_called()
+
+    def test_a_lost_holder_falls_back_to_a_new_labelled_tab(self):
+        def layout(*args):
+            if args[0] == "split" and HOLDER in args:
+                raise rx.RxError("rex", "gone")
+            return fake_layout(*args)
+
+        self.create.side_effect = layout
+        self.run_restart()
+        self.assertEqual(self.create.call_args.args[0], "run")
+        labels = [call.args[2]["label"] for call in self.api.call_args_list if call.args[1] == "session.set_window_label"]
+        self.assertEqual(labels, ["owner"])
+
+    def test_failed_candidate_keeps_the_holder_until_cancel(self):
+        with self.assertRaises(rx.RxError):
+            self.run_restart(candidate=seen(exists=False))
+        self.assertEqual(state.read_record(CHILD)["restart_plan"]["holder_block_id"], HOLDER)
+        self.assertNotIn(HOLDER, self.closed)
+        rx.cancel_restart(self.source)
+        self.assertIn(HOLDER, self.closed)
+
+    def test_kill_and_rm_refuse_a_replaced_block_id(self):
+        self.save({**self.source, "state": "finished", "replacement_block_id": REPLACEMENT},
+                  record(REPLACEMENT, "owner"))
+        for command in ("kill", "rm"):
+            with self.subTest(command=command), patch.object(rx, "terminate_record") as terminate, \
+                    patch.object(rx, "remove_record_links") as remove:
+                with self.assertRaises(rx.RxError) as caught:
+                    getattr(rx, f"command_{command}")(rx.parser().parse_args([command, CHILD]))
+                self.assertEqual(caught.exception.kind, "finished")
+                self.assertIn(REPLACEMENT, str(caught.exception))
+                terminate.assert_not_called()
+                remove.assert_not_called()
 
     def test_l1_moved_session_is_saved_and_used_for_delivery(self):
         def rex(*args, **kwargs):
