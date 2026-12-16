@@ -28,7 +28,7 @@ The profile extends the built-in `:workspace` profile.
 | `commondir`, `gitdir`, `config.worktree` in the worktree Git folder | read |
 
 The repository `config`, `hooks`, `info`, and `packed-refs` stay read-only.
-The network stays closed.
+The network stays closed. Do not open it to reach the Rex socket.
 
 ## Accepted risks
 
@@ -42,7 +42,8 @@ The network stays closed.
   still succeeds. `[test: codex sandbox, Codex 0.177.4]`
 - Commands that write `packed-refs` or other repository files can fail.
   `[unverified]`
-- The worker cannot run `rx`. To report, see the Codex notify section in
+- The worker must not call `rx send`. It refuses to run in the sandbox. To
+  report, see the Codex notify section in
   [blocked-hooks.md](blocked-hooks.md).
 
 ## Why a profile
