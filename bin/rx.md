@@ -188,7 +188,19 @@ The fresh period can delay waits and later restarts for up to 90 seconds.
 Sends also wait while startup has no status.
 A status of `working`, `done`, `blocked`, or `error` ends that grace period earlier.
 The output lists both block IDs and both PIDs.
-Names and old block IDs follow committed replacements, including messages queued before restart. `[test: bin/test-rx]`
+Names and old block IDs follow committed replacements, including messages queued before restart.
+`rx kill` refuses a replaced block ID with `finished`. Use the name or the new block ID.
+`rx rm` on a replaced block ID removes only that old record. It does not touch the replacement.
+This protects the replacement from an old cleanup script. `[test: bin/test-rx]`
+
+A restart of a direct program keeps the tab, the tab position, and the split blocks.
+Before `/exit`, the helper splits a temporary holder block beside the old pane.
+This holder keeps the tab open and takes the place of the old pane.
+The helper splits the replacement beside the holder, then closes the holder after the commit.
+A failed candidate leaves the holder for a retry. A failure before the old pane exits closes it.
+The holder also exits by itself when the old record no longer holds its plan.
+This covers older `rx watch` and `rx send` processes, which do not know the holder. `[test: bin/test-rx]`
+If the holder is gone, the replacement opens in a new last tab. `[test: bin/test-rx]`
 
 On Linux, the helper reads the original command before exit.
 It keeps `--agent`, `--brief`, `--disable-slash-commands`, and clear `--add-dir` arguments.
@@ -232,7 +244,7 @@ A live old process loses its plan after a failed attempt.
 If the helper dies, watching or sending clears its expired plan while the old process still lives.
 This restores normal watching and lets a retry make new safe checks. `[test: bin/test-rx]`
 
-Use `rx restart NAME --cancel` to remove a saved plan and close its unfinished candidate.
+Use `rx restart NAME --cancel` to remove a saved plan and close its unfinished candidate and holder.
 Shell cancellation leaves the shell open.
 It prints `resume_command` only after the old Claude PID ends.
 Wait for its prompt before using that command manually.

@@ -43,6 +43,7 @@ HOST = None
 REGISTRY_DEPTH = ContextVar("rx_registry_depth", default=0)
 RESTART_PROTOCOL = 3
 SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash"}
+HOLDER_WAIT = 'while grep -qsF -- "$1" "$2"; do sleep 1; done'
 IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 
 
@@ -632,6 +633,21 @@ def active_restart(record, plan):
     return current
 
 
+def split_beside(block_id, label, cwd, command):
+    return rex_json("split", "-s", block_id, "-b", block_id, "--split=right", "--label", label, "-c", cwd,
+                    "--focus=false", "--json", "--", *command)
+
+
+def holder_command(plan, block_id):
+    return ["sh", "-c", HOLDER_WAIT, "restarting", plan["id"], str(rx_state.record_path(block_id))]
+
+
+def close_holder(plan):
+    holder = plan.get("holder_block_id")
+    if holder:
+        rex("block", "close", "-s", holder, holder, check=False)
+
+
 def expire_restart(record):
     plan = record.get("restart_plan") or {}
     if (plan.get("old_block_id") == record["block_id"] and plan.get("expires_at", float("inf")) < time.time()
@@ -639,6 +655,7 @@ def expire_restart(record):
             and pid_alive(plan["old_pid"])):
         record.pop("restart_plan", None)
         rx_state.write_record(record)
+        close_holder(plan)
     return record
 
 
@@ -757,6 +774,11 @@ def arm_restart(record, plan, deadline=None):
             current.pop("restart_plan", None)
             rx_state.write_record(current)
             return False
+        if mode == "pane":
+            holder = split_beside(current["block_id"], "restarting", plan["cwd"], holder_command(plan, current["block_id"]))
+            plan["holder_block_id"] = holder["block_ids"][0]
+            current["restart_plan"] = plan
+            rx_state.write_record(current)
         deliver(current, "/exit", restart_id=plan["id"])
         return True
 
@@ -874,9 +896,18 @@ def replace_restart_pane(record, plan):
         candidate = rx_state.read_record(existing)
         if candidate:
             return candidate
-    environment = restart_environment(current)
-    created = rex_json("run", "-s", current["session_id"], "--label", current["name"], "-c", plan["cwd"],
-                       "--focus=false", "--json", "--", *environment, *plan["command"])
+    command = [*restart_environment(current), *plan["command"]]
+    holder = current["restart_plan"].get("holder_block_id")
+    created = None
+    if holder:
+        try:
+            created = {**split_beside(holder, current["name"], plan["cwd"], command),
+                       "window_id": current.get("window_id")}
+        except RxError:
+            holder = None
+    if created is None:
+        created = rex_json("run", "-s", current["session_id"], "--label", current["name"], "-c", plan["cwd"],
+                           "--focus=false", "--json", "--", *command)
     saved = {**current["restart_plan"], "candidate_block_id": created["block_ids"][0]}
     candidate = {**current, "block_id": created["block_ids"][0], "window_id": created.get("window_id"),
                  "cwd": plan["cwd"], "state": "starting", "program": "claude", "created_at": now(),
@@ -886,7 +917,7 @@ def replace_restart_pane(record, plan):
     current["restart_plan"] = saved
     rx_state.write_record(current)
     rx_state.write_record(candidate)
-    if candidate.get("window_id"):
+    if not holder and candidate.get("window_id"):
         api(candidate["session_id"], "session.set_window_label", {"session_id": candidate["session_id"],
             "window_id": candidate["window_id"], "label": candidate["name"]})
     return candidate
@@ -923,6 +954,7 @@ def commit_restart(record, plan, candidate, pid):
     current.pop("restart_plan", None)
     current.update(state="finished", finished_at=now(), replacement_block_id=candidate["block_id"])
     rx_state.write_record(current)
+    close_holder(plan)
     return children
 
 
@@ -981,8 +1013,9 @@ def restart_locked(record, args):
                     discard_restart_candidate(current, plan)
                     current = rx_state.read_record(record["block_id"])
                     if pid_alive(plan["old_pid"]):
-                        current.pop("restart_plan", None)
+                        saved = current.pop("restart_plan", None) or {}
                         rx_state.write_record(current)
+                        close_holder(saved)
                     elif plan.get("mode") == "shell":
                         current["restart_plan"]["shell_failed"] = True
                         rx_state.write_record(current)
@@ -1009,6 +1042,7 @@ def cancel_restart(record):
         candidate.update(state="finished", finished_at=now(), exit={"restart_cancelled": True})
         rx_state.write_record(candidate)
         rex("block", "close", "-s", candidate["session_id"], candidate["block_id"], check=False)
+    close_holder(plan)
     return record
 
 
@@ -1346,9 +1380,19 @@ def terminate_record(record, exit_info):
     finish(record, exit_info)
 
 
+def replaced_record(target):
+    old = rx_state.read_record(target) if target and target.startswith("block:") and not HOST else None
+    return old if old and old.get("replacement_block_id") else None
+
+
 def command_kill(args):
-    record = resolve(args.target)
-    terminate_record(record, {"killed": True})
+    with registry_guard():
+        old = replaced_record(args.target)
+        if old:
+            raise RxError("finished", f"a restart replaced {args.target} with {old['replacement_block_id']}: "
+                                      "use the name or the new block ID")
+        record = resolve(args.target)
+        terminate_record(record, {"killed": True})
     print_json({"name": label(record), "state": "finished"})
     return 0
 
@@ -1372,8 +1416,21 @@ def remove_record_links(record):
             rx_state.delete_record(item["block_id"])
 
 
+def remove_replaced_record(old):
+    for item in rx_state.records():
+        if item.get("replacement_block_id") == old["block_id"]:
+            item["replacement_block_id"] = old["replacement_block_id"]
+            rx_state.write_record(item)
+    rx_state.delete_record(old["block_id"])
+
+
 def command_rm(args):
     with registry_guard():
+        old = replaced_record(args.target)
+        if old:
+            remove_replaced_record(old)
+            print_json({"name": label(old), "removed": True})
+            return 0
         record = cancel_restart(resolve(args.target))
         if is_live(record):
             observation = observe(record)
