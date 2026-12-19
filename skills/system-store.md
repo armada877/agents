@@ -1,7 +1,7 @@
 # System store
 
-The system store is one local git repo with no remote. It holds the state of
-this host and its security items. Each agent finds its path in one config
+The system store is one local git repo with no remote, for host state and
+security items. Each agent finds its path in one config
 file: `${XDG_CONFIG_HOME:-$HOME/.config}/hc/system-store`. Do not write the
 path in a public repo.
 
@@ -25,8 +25,6 @@ deploys.log                    one line per deploy: date, service, digest, resul
   watch write to the store.
 - Owners read the store before a plan that touches the host. Owners do not
   write to it.
-- The deploy worker writes the inventory and deploy log through the deploy
-  command. Do not start a separate store owner.
 - Each writer reads the store first. It commits its result before it ends.
 - One writer commits at a time. Use `flock -w 60 "$store/.lock"` around
   `git add` and `git commit`.
@@ -35,8 +33,8 @@ deploys.log                    one line per deploy: date, service, digest, resul
 
 ## Access watch contract
 
-The access watch is a plain script on a user timer. It is not an agent. It
-is not built yet. The repo of the host services owns it.
+The access watch is a plain script on a user timer, not an agent. It is not
+built yet. The host services repo owns it.
 
 - It runs every 2 hours. It is read-only on the host.
 - It reads the live state: listening sockets, Serve routes, user units,
@@ -44,6 +42,5 @@ is not built yet. The repo of the host services owns it.
 - It compares the live state with `policy/access.md`.
 - It writes `watch/latest.md`. The first line is `status: clear` or
   `status: check`. Each next line is one item that differs.
-- It commits under the lock.
 - On `status: check`, it sends one line with the file path to the
   hypervisor with `rx send`. The user decides the next step.

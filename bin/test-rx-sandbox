@@ -989,7 +989,7 @@ class DnsSettingTests(unittest.TestCase):
                 self.assertEqual(args[args.index("--dns") + 1], address)
 
     def test_only_a_non_public_resolver_gets_a_filter_exception(self):
-        for address, expected in (("192.0.2.53", ["--env", "RX_SANDBOX_DNS=192.0.2.53"]), ("9.9.9.9", []), ("10.1.2.3", ["--env", "RX_SANDBOX_DNS=10.1.2.3"]),
+        for address, expected in (("192.0.2.53", ["--env", "RX_SANDBOX_DNS=192.0.2.53"]), ("9.9.9.9", []), ("198.51.100.53", ["--env", "RX_SANDBOX_DNS=198.51.100.53"]),
                                   ("fd00::53", ["--env", "RX_SANDBOX_DNS=fd00::53"])):
             with self.subTest(address=address), unittest.mock.patch.object(
                     module, "configured_dns", return_value=module.ipaddress.ip_address(address)):
@@ -1003,14 +1003,14 @@ class DnsSettingTests(unittest.TestCase):
         sandbox = module.Sandbox(Path("/w"), module.parse_config({"name": "app", "port": 8000}))
         with fake_engine(calls), unittest.mock.patch.object(module, "engine", return_value=module.Docker()), \
                 unittest.mock.patch.object(module, "configured_dns",
-                                           return_value=module.ipaddress.ip_address("10.1.2.3")), \
+                                           return_value=module.ipaddress.ip_address("198.51.100.53")), \
                 unittest.mock.patch.object(module, "ensure_asset_image", return_value="egress-image"), \
                 unittest.mock.patch.object(module, "remove_container"), \
                 unittest.mock.patch.object(module, "host_addresses", return_value=[]):
             with module.egress_filter(sandbox):
                 pass
         setup = calls[1]
-        self.assertLess(setup.index("RX_SANDBOX_DNS=10.1.2.3"), setup.index("egress-image"))
+        self.assertLess(setup.index("RX_SANDBOX_DNS=198.51.100.53"), setup.index("egress-image"))
 
     def test_egress_rules_accept_dns_only_on_port_53_before_the_private_refusal(self):
         rules = (module.ASSETS / "egress.nft").read_text().splitlines()
@@ -1117,7 +1117,7 @@ class DaemonNamespaceTests(unittest.TestCase):
 
     def test_remote_or_unknown_daemon_is_refused(self):
         remapped = "0 100000 65536\n"
-        for address, pid, text in (("tcp://10.0.0.1:2375", 42, remapped), ("ssh://host", 42, remapped),
+        for address, pid, text in (("tcp://203.0.113.1:2375", 42, remapped), ("ssh://host", 42, remapped),
                                    ("unix:///run/docker.sock", 0, remapped),
                                    ("unix:///run/docker.sock", 42, "0 0 4294967295\n"),
                                    ("unix:///run/docker.sock", 42, "")):

@@ -33,7 +33,7 @@ folder. For `rex`, use the `/rex` skill.
 
 ## Start an owner
 
-Start one owner for each goal. A new feature or a pivot is a new goal.
+A new feature or a pivot is a new goal.
 
 1. Choose the name `o-<topic>`, lowercase, 32 characters or fewer.
 2. Make the worktree with the commands in `bin/rx-hypervisor.md`. For a

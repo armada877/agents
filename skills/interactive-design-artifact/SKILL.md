@@ -11,30 +11,25 @@ description: >-
 
 # Interactive design artifact
 
-This skill makes a design page that a reader clicks through. It is the same
-content as the design doc in the repo, shown as pictures and small tools.
 An example is in `references/example-design.html`. It shows syn-cli at public commit
-`c1926aaaa74c0da9143cddf140ed6ba019decf1b`. The example maps CLI commands,
-SQLite tables, fetch guards, and the documented metadata migration. Read it before you write a new page. Copy its CSS, its helpers, and its section layout.
+`c1926aaaa74c0da9143cddf140ed6ba019decf1b`. Read it before you write a new page. Copy its CSS, its helpers, and its section layout.
 
 ## Before you start
 
-1. Load the `artifact-design` skill. Its contract applies: the `<title>`, the
-   color tokens, dark mode, the allowed CDNs, and the phone layout.
+1. Load the `artifact-design` skill. Its contract applies.
 2. Find the source of truth. Use this order:
    1. The code on the PR branch.
    2. The OpenAPI spec.
    3. The design doc in the repo (for example `doc/plans/YYYY-MM-DD-<topic>.md`).
 3. If the design doc does not exist, write it first. The page comes from the
-   doc. The doc never comes from the page.
+   doc, never the reverse.
 
 ## Rules
 
-- Write all text in Simplified Technical English. Keep sentences short.
-- Use the architecture template headings in the table below. Each heading
-  must appear on the page, with its exact name. A heading can be a tab, a panel title, or a sub-heading.
-- Put pictures first. Use a diagram, a table, or a tool in place of a
-  paragraph. Keep each paragraph to 3 sentences or fewer.
+- Write all text in Simplified Technical English.
+- Use the architecture template headings in the table below. Show each
+  one with its exact name. A heading can be a tab, a panel title, or a sub-heading.
+- Use a diagram, a table, or a tool in place of a paragraph. Keep each paragraph to 3 sentences or fewer.
 - Do not invent facts. Each route, status code, column, and field name must
   match the code. Mark a planned part as planned (for example "PR 3").
 - Do not put secrets or customer PII on the page. Use fake ids such as
@@ -43,8 +38,8 @@ SQLite tables, fetch guards, and the documented metadata migration. Read it befo
 
 ## Page layout
 
-One HTML file. A compact header, a sticky tab bar with prev and next
-buttons, and one tab for each group of headings.
+One HTML file: a compact header, a sticky tab bar with prev and next
+buttons, and one tab for each heading group.
 The table describes the syn-cli example. Keep the headings when adapting another system.
 
 | Tab | Template headings | Interactive part |
@@ -64,7 +59,7 @@ Use rollout stages or rejected alternatives only when the source supports them.
 
 The example defines `--accent`, `--dev`, `--loc`, `--user`, `--bad`, and
 `--line`. Read their meanings in the example. Give each token one meaning for
-each subject, and keep it the same in each tab.
+each subject.
 
 ## How to build it
 
@@ -77,10 +72,10 @@ each subject, and keep it the same in each tab.
    and `showTab`. Escape text and interpolated attribute values with `esc` before inserting HTML.
    The helper escapes ampersand, less-than, greater-than, double quote, and single quote.
    Apply it to chip keys, action keys, labels, and source links.
-   Use raw values with `textContent`, `setAttribute`, and dataset comparisons. The browser decodes HTML entities during parsing.
+   Use raw values with `textContent`, `setAttribute`, and dataset comparisons.
 3. Draw diagrams as inline SVG from the data. Use the shared color tokens.
    Define component colors and control-state colors for the subject.
-   Keep these meanings consistent across tabs.
+   Keep color meanings the same across tabs.
 4. Make it accessible: `role="tablist"`, `aria-selected`, `aria-pressed` on
    chips, `aria-live` on result panels, and keyboard support for tabs and
    tables.
@@ -98,11 +93,10 @@ each subject, and keep it the same in each tab.
 1. Change the design doc in the repo first.
 2. Change the code (or have a worker change it).
 3. Update the page from the code, not from memory. Grep the page for each
-   removed name (for example a dropped table or route) and remove each hit.
+   removed name, such as a table or route, and remove each hit.
    Update every tab: the summary, the picture, the flows, the ER data, the
    API data, the simulator, the rules, the migration rows, and the
-   alternatives. Record rejected designs only when the source documents their rejection.
+   alternatives.
 4. For a large change, ask a read-only agent to compare the page with the PR
    code. Give it the data object names and the source-of-truth order.
-5. Run the script check. Publish to the same file path, so the URL stays the
-   same. Add a short `label` that names the change.
+5. Run the script check. Publish to the same file path to keep the URL. Add a short `label` that names the change.
