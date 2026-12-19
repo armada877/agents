@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 
+import fcntl
 import json
 import os
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 
 PROFILE = "rx-worker"
@@ -11,6 +14,8 @@ APPROVAL_ARGS = ["-c", 'approval_policy="never"']
 ALIASES = {"-m": "--model", "-c": "--config"}
 ALLOWED_OPTIONS = ("--model", "--config", "--add-dir")
 ALLOWED_KEYS = ("model", "model_reasoning_effort", "notify")
+SHARED_FILES = ("auth.json", "config.toml", "AGENTS.md", "AGENTS.override.md", "skills", "hooks.json",
+                "plugins", "agents", "profiles", "managed_config.toml", "requirements.toml", ".credentials.json")
 
 
 class Refused(Exception):
@@ -88,14 +93,74 @@ def check(args, folders):
                 raise Refused(f"--add-dir {value} gives access to the repository Git folder")
 
 
+def private_folder(path):
+    if path.is_symlink():
+        raise Refused(f"{path.name} must not be a link")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.stat().st_uid != os.getuid():
+        raise Refused(f"{path.name} must belong to the current user")
+    path.chmod(0o700)
+
+
+def shared_link(destination, source):
+    if destination.is_symlink():
+        if destination.readlink() == source:
+            return
+        destination.unlink()
+    elif destination.exists():
+        raise Refused(f"{destination.name} must be a link")
+    destination.symlink_to(source)
+
+
+def refresh_rules(folder):
+    private_folder(folder)
+    for path in folder.iterdir():
+        if not path.is_symlink() and not path.is_file():
+            raise Refused("the worker rules folder must contain only files")
+    source = Path(__file__).resolve().with_name("rx-codex.rules")
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(source.read_bytes())
+            stream.flush()
+            os.replace(temporary, folder / "worker.rules")
+        finally:
+            temporary.unlink(missing_ok=True)
+    for path in folder.iterdir():
+        if path.name != "worker.rules":
+            path.unlink()
+
+
+def worker_home():
+    source = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state").expanduser()
+    selected = state / "rx/codex-home"
+    if overlaps(str(selected.resolve()), str(source)):
+        raise Refused("the worker Codex home must be separate from the user Codex home")
+    private_folder(selected)
+    with (selected / ".refresh.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        refresh_rules(selected / "rules")
+        for name in SHARED_FILES:
+            target = source / name
+            destination = selected / name
+            if name in ("auth.json", "config.toml") or target.exists() or target.is_symlink():
+                shared_link(destination, target)
+            elif destination.is_symlink():
+                destination.unlink()
+    return str(selected.resolve())
+
+
 def main():
     args = sys.argv[1:]
     folders = git_folders()
     try:
         check(args, folders)
-    except Refused as refusal:
+        selected_home = worker_home()
+    except (Refused, OSError) as refusal:
         print(f"rx-codex: {refusal}.", file=sys.stderr)
         return 2
+    os.environ["CODEX_HOME"] = selected_home
     os.execvp("codex", ["codex", *APPROVAL_ARGS, *profile_args(folders), *args])
 
 
