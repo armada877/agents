@@ -188,7 +188,7 @@ The fresh period can delay waits and restarts for up to 90 seconds.
 Sends also wait while startup has no status.
 A status of `working`, `done`, `blocked`, or `error` ends it earlier.
 The output lists both block IDs and both PIDs.
-Names and old block IDs follow committed replacements, including messages queued before restart.
+Names and old block IDs follow replacements, including queued messages.
 `rx kill` refuses a replaced block ID with `finished`. Use the name or the new block ID.
 `rx rm` on a replaced block ID removes only that old record. It does not touch the replacement.
 This protects the replacement from old cleanup scripts. `[test: bin/test-rx]`
@@ -217,7 +217,7 @@ Permission modes changed during a session can still differ after resume.
 `bypassPermissions` does not return automatically, and manual mode can follow `permissions.defaultMode` from settings.
 See [Claude Code session docs](https://code.claude.com/docs/en/sessions#permission-mode-on-resume).
 
-After merge, let old `rx send --detach` processes end before the first restart.
+After merge, let old `rx send --detach` processes end before restart.
 They keep old code and cannot follow replacement records.
 
 Restart needs a watcher from this version, or none.
@@ -247,9 +247,9 @@ This restores normal watching and lets a retry make new safe checks. `[test: bin
 Use `rx restart NAME --cancel` to remove a saved plan and close its unfinished candidate and holder.
 Shell cancellation leaves the shell open.
 It prints `resume_command` only after the old Claude PID ends.
-Wait for its prompt before you use it.
+Wait for its prompt first.
 After failure or cancellation, ordinary messages stay blocked while Claude is absent.
-Use `rx send --raw --force NAME COMMAND` to recover, after you confirm the shell prompt.
+Use `rx send --raw --force NAME COMMAND` to recover, after you confirm the prompt.
 This command cancels a failed shell plan before it sends the text.
 An active restart still blocks all sends.
 A successful restart removes the temporary input guard. `[test: bin/test-rx]`
@@ -324,7 +324,8 @@ The SendMessage tests before the port (2026-11-11) used hc. They do not depend o
 
 ## Root commands
 
-A worker gives its owner the exact command. The owner opens a new Rex tab, then types one line, no newline:
+A worker gives its owner the exact command. The owner opens a new Rex tab, tells the user which, and uses its shell block ID.
+The owner types one line, no newline:
 `rex send -b "$block" "echo phone-check"`. `[test: rex capture]` Do not use `rx send`.
 The user presses Enter and types the password.
 
