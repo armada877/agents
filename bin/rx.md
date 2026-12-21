@@ -1,7 +1,7 @@
 # rx
 
-`rx` runs agents in Rex terminals and watches them. It replaces the parts
-of `hc` that the agent skills use. It calls the `rex` CLI. It needs Rex
+`rx` runs agents in Rex terminals and watches them. It replaces the `hc` parts
+that agent skills use. It calls the `rex` CLI. It needs Rex
 0.1.0-preview.25 or later. `[test: rex whoami, preview.25]`
 
 For the `rex` CLI itself, use the `/rex` skill. Install it with
@@ -125,7 +125,7 @@ it appends one JSON line to `$XDG_STATE_HOME/hc/rx/send-failures.log`
 (`~/.local/state/hc/rx/send-failures.log` by default):
 `{"time": ..., "target": ..., "kind": ..., "message": ...}`.
 
-A foreground `rx send` keeps the caller `working` during this wait. An `rx wait` on the caller can then time out (exit 124). `[test: owner to h, 2026-11-28]`
+A foreground `rx send` keeps the caller `working` meanwhile. An `rx wait` on the caller can then time out (exit 124). `[test: owner to h, 2026-11-28]`
 
 It wraps the text in a tag: `<rx from="o-topic">text</rx>`. A message to
 your own child also has `reach="rx send <you> when done or stuck"`. A
@@ -150,7 +150,7 @@ For a shell, Rex must confirm its process ancestry.
 Claude must be a direct child of the pane shell. Nested shells are refused before `/exit`.
 The helper refuses shell scripts and `-c` commands because their next input can belong to another command. `[test: bin/test-rx]`
 
-The default timeout is 600 seconds for each target, including exit and startup.
+The default timeout is 600 seconds for each target, with exit and startup.
 A timeout returns exit 124.
 `--force` permits `role=hypervisor`. It never bypasses safe checks or the watcher guard.
 `--dry-run` prints the plan without sending input.
@@ -181,17 +181,17 @@ Clearing the command cache does not replace that PATH with a new login environme
 Only variables already in the shell return; variables set for the first Claude command alone are not copied. `[test: bin/test-rx]`
 
 The old record and child links stay in place until the candidate reports the same Claude session ID.
-The helper then keeps the name, labels, parent, notification setting, and Rex session ownership.
-It changes each child record to use the new block as its parent.
+The helper then keeps the name, labels, parent, notify setting, and Rex session ownership.
+It makes the new block each child's parent.
 The replacement keeps the window label and starts with `fresh=True`.
-The fresh period can delay waits and later restarts for up to 90 seconds.
+The fresh period can delay waits and restarts for up to 90 seconds.
 Sends also wait while startup has no status.
-A status of `working`, `done`, `blocked`, or `error` ends that grace period earlier.
+A status of `working`, `done`, `blocked`, or `error` ends it earlier.
 The output lists both block IDs and both PIDs.
-Names and old block IDs follow committed replacements, including messages queued before restart.
+Names and old block IDs follow replacements, including queued messages.
 `rx kill` refuses a replaced block ID with `finished`. Use the name or the new block ID.
 `rx rm` on a replaced block ID removes only that old record. It does not touch the replacement.
-This protects the replacement from an old cleanup script. `[test: bin/test-rx]`
+This protects the replacement from old cleanup scripts. `[test: bin/test-rx]`
 
 A restart of a direct program keeps the tab, the tab position, and the split blocks.
 Before `/exit`, the helper splits a temporary holder block beside the old pane.
@@ -199,29 +199,29 @@ This holder keeps the tab open and takes the place of the old pane.
 The helper splits the replacement beside the holder, then closes the holder after the commit.
 A failed candidate leaves the holder for a retry. A failure before the old pane exits closes it.
 The holder also exits by itself when the old record no longer holds its plan.
-This covers older `rx watch` and `rx send` processes, which do not know the holder. `[test: bin/test-rx]`
+This covers older `rx watch` and `rx send` processes. `[test: bin/test-rx]`
 If the holder is gone, the replacement opens in a new last tab. `[test: bin/test-rx]`
 
 On Linux, the helper reads the original command before exit.
-It keeps `--agent`, `--brief`, `--disable-slash-commands`, and clear `--add-dir` arguments.
+It keeps `--agent`, `--brief`, `--disable-slash-commands`, and clear `--add-dir`.
 It does not repeat a startup `--model` value that can replace a later model change.
 It refuses `--permission-mode`, `--dangerously-skip-permissions`, and `--effort`.
-The helper cannot verify exact permission or effort preservation for those launch options.
+The helper cannot verify that those options survive.
 It removes old resume and session selectors and supplies the exact session ID.
 It refuses an unreadable command or any launch option that it cannot preserve safely.
 This includes tool limits, settings text, MCP config options, and ambiguous `--add-dir` argument groups.
 Put the original prompt before `--add-dir`, or separate it with `--`, to keep directory arguments clear.
-It never silently drops an unknown access or security option. `[test: bin/test-rx]`
+It never drops an unknown access or security option. `[test: bin/test-rx]`
 
 Permission modes changed during a session can still differ after resume.
 `bypassPermissions` does not return automatically, and manual mode can follow `permissions.defaultMode` from settings.
 See [Claude Code session docs](https://code.claude.com/docs/en/sessions#permission-mode-on-resume).
 
-After merge, let old `rx send --detach` processes end before the first restart.
-Those processes keep old code and cannot follow replacement records.
+After merge, let old `rx send --detach` processes end before restart.
+They keep old code and cannot follow replacement records.
 
-Restart needs a watcher from this version, or no watcher.
-It refuses an older or unknown watcher before it sends input.
+Restart needs a watcher from this version, or none.
+It refuses an older or unknown watcher before any input.
 Stop the older watcher process after you verify its PID and command.
 Start the new watcher detached:
 
@@ -232,7 +232,7 @@ nohup rx watch >> "${XDG_STATE_HOME:-$HOME/.local/state}/hc/rx/watch.log" 2>&1 <
 The helper checks protocol 3 and watcher lock ownership through Linux `/proc` files.
 If it cannot check an active watcher, it refuses the restart.
 Without a watcher, the helper holds its lock during restart.
-It starts a watcher after it releases that lock, unless `RX_NO_WATCH=1`. `[test: bin/test-rx]`
+It then starts a watcher, unless `RX_NO_WATCH=1`. `[test: bin/test-rx]`
 
 All rx senders wait while the saved plan exists. `--force` does not bypass the plan.
 A failed candidate leaves the old record and children intact for a retry.
@@ -247,23 +247,23 @@ This restores normal watching and lets a retry make new safe checks. `[test: bin
 Use `rx restart NAME --cancel` to remove a saved plan and close its unfinished candidate and holder.
 Shell cancellation leaves the shell open.
 It prints `resume_command` only after the old Claude PID ends.
-Wait for its prompt before using that command manually.
+Wait for its prompt first.
 After failure or cancellation, ordinary messages stay blocked while Claude is absent.
-Use `rx send --raw --force NAME COMMAND` for deliberate recovery after you confirm the shell prompt.
+Use `rx send --raw --force NAME COMMAND` to recover, after you confirm the prompt.
 This command cancels a failed shell plan before it sends the text.
 An active restart still blocks all sends.
 A successful restart removes the temporary input guard. `[test: bin/test-rx]`
-Cancellation restores normal exit and orphan handling.
-If the old parent has exited, normal orphan handling can close its children.
+Cancellation restores normal orphan handling.
+If the old parent has exited, it can close its children.
 `rx kill`, `rx rm`, and orphan cleanup also cancel plans, so a later retry cannot revive an ended agent.
-When children still refer to a removed record, `rx rm` keeps a finished record for orphan cleanup. `[test: bin/test-rx]`
+If children still refer to a removed record, `rx rm` keeps a finished record for cleanup. `[test: bin/test-rx]`
 
 Wait commands report an active plan as `restarting`, including when its old pane has exited.
 They follow the final block and do not report that transition as a child exit. `[test: bin/test-rx]`
 
 The helper skips Codex and other apps.
 `codex resume --last` selects the newest session for the directory, which can belong to another pane.
-It does not bind the resume command to the target pane's session. `[help: codex resume]`
+It cannot bind the resume command to the pane's session. `[help: codex resume]`
 
 ## Wait
 
@@ -274,8 +274,8 @@ It does not bind the resume command to the target pane's session. `[help: codex 
   `--children any` returns at the next change: a child stops working, is
   `blocked` or `error`, or exits.
 - A new terminal counts as working until it reports `working`, `done`,
-  `blocked`, or `error`, for 90 seconds at most. This covers the startup
-  `idle` of an agent before its first turn.
+  `blocked`, or `error`, for 90 seconds at most. This covers startup
+  `idle` before the first turn.
 - `rx wait` polls each second. A turn shorter than one poll can stay
   hidden until the 90-second limit ends. `[test: bin/test-rx]`
 - The default timeout is 180 seconds. A timeout is a check-in. Wait again.
@@ -320,8 +320,14 @@ different permission mode can hold a message for its user. A
 user. A message to a session that ended fails. Check `rx ls` before a
 resend.
 
-The SendMessage tests in this file before the port (2026-11-11) used hc.
-They do not depend on the terminal. `[unverified]` with Rex.
+The SendMessage tests before the port (2026-11-11) used hc. They do not depend on the terminal. `[unverified]` with Rex.
+
+## Root commands
+
+A worker gives its owner the exact command. The owner opens a new Rex tab, tells the user which, and uses its shell block ID.
+The owner types one line, no newline:
+`rex send -b "$block" "echo phone-check"`. `[test: rex capture]` Do not use `rx send`.
+The user presses Enter and types the password.
 
 ## Limits
 
