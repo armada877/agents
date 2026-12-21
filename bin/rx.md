@@ -182,7 +182,7 @@ Only variables already in the shell return; variables set for the first Claude c
 
 The old record and child links stay in place until the candidate reports the same Claude session ID.
 The helper then keeps the name, labels, parent, notify setting, and Rex session ownership.
-It changes each child record to use the new block as its parent.
+It makes the new block each child's parent.
 The replacement keeps the window label and starts with `fresh=True`.
 The fresh period can delay waits and restarts for up to 90 seconds.
 Sends also wait while startup has no status.
@@ -324,7 +324,7 @@ The SendMessage tests before the port (2026-11-11) used hc. They do not depend o
 
 ## Root commands
 
-For root, open a new Rex tab. Use its shell block ID. Type one line, no newline:
+A worker gives its owner the exact command. The owner opens a new Rex tab, then types one line, no newline:
 `rex send -b "$block" "echo phone-check"`. `[test: rex capture]` Do not use `rx send`.
 The user presses Enter and types the password.
 

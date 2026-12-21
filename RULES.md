@@ -4,7 +4,7 @@ Each rx agent reads this file. Each line has a date, an end, a rule, and a
 source. Only hard safety rules are permanent. A new rule replaces a line or
 ends on a date. Keep 25 rule lines or fewer. "Plan" is the user's plan of 2026-11-10.
 
-- 2026-11-10, permanent: Never run `sudo` or commands that can open desktop password prompts (polkit, `pkexec`, `resolvectl statistics`, system-level `systemctl` changes). Use `--no-ask-password` where available. For root, open a new Rex tab, type the exact `sudo` command without Enter, and tell the user which tab. (Plan, User 2026-12-20)
+- 2026-11-10, permanent: Never run `sudo` or commands that can open desktop password prompts (polkit, `pkexec`, `resolvectl statistics`, system-level `systemctl` changes). Use `--no-ask-password` where available. For root, give your owner the exact `sudo` command. The owner types it in a new Rex tab, without Enter. (Plan, User 2026-12-20)
 - 2026-11-10, permanent: Do not go around a permission denial or sandbox. Do not answer another agent's permission or trust prompt. (Plan)
 - 2026-11-23, until 2027-05-10: Exception to the trust rule: at the user's request, h may mark a new repo that h made as trusted in Claude Code, before its owner starts. No other folder. (User, 2026-11-23: "h pre-trusts new repos")
 - 2026-11-10, permanent: Keep secrets out of prompts, repos, labels, reports, and state files. Record only path, type, and mode. (Plan)
